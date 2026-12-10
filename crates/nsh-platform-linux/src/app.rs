@@ -609,6 +609,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     options.notifications = true;
     prefer_gl_on_nvidia();
     select_vulkan_drivers();
+    preload_vulkan_driver();
     fill_data_dirs();
     skip_idle_portal();
     nsh_engine::perf::startup_mark("portal_checked", format_args!(""));
@@ -864,6 +865,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         if !held {
             prepare_renderer();
         }
+        finish_vulkan_preload();
         nsh_engine::perf::startup_mark("renderer_prepared", format_args!(""));
         install_shortcuts(app, &window, &view.surface);
         *shown.borrow_mut() = Some((window.clone(), view.clone()));
@@ -918,17 +920,7 @@ fn prepare_renderer() {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
     };
-    let vulkan_off = gtk::minor_version() < 16
-        || std::env::var("GDK_DISABLE")
-            .is_ok_and(|v| v.split([',', ' ', ':']).any(|f| f == "vulkan"));
-    let candidates: &[bool] = match std::env::var("GSK_RENDERER").as_deref() {
-        Ok("gl" | "ngl" | "opengl") => &[false],
-        Ok("vulkan") => &[true],
-        Err(_) | Ok("") if !vulkan_off => &[true, false],
-        Err(_) | Ok("") => &[false],
-        _ => &[],
-    };
-    for &vulkan in candidates {
+    for &vulkan in renderer_candidates() {
         // SAFETY: GSK's type functions, which register the types on their
         // first call.
         let ty: glib::Type = unsafe {
@@ -945,6 +937,22 @@ fn prepare_renderer() {
             PREPARED.with(|p| *p.borrow_mut() = Some(renderer));
             return;
         }
+    }
+}
+
+/// The renderers GTK tries, in its order: true for Vulkan, false for GL.
+/// `GSK_RENDERER`'s, else Vulkan (GTK's default since 4.16, unless
+/// `GDK_DISABLE` turns it off), else GL; none for any other (`cairo`).
+fn renderer_candidates() -> &'static [bool] {
+    let vulkan_off = gtk::minor_version() < 16
+        || std::env::var("GDK_DISABLE")
+            .is_ok_and(|v| v.split([',', ' ', ':']).any(|f| f == "vulkan"));
+    match std::env::var("GSK_RENDERER").as_deref() {
+        Ok("gl" | "ngl" | "opengl") => &[false],
+        Ok("vulkan") => &[true],
+        Err(_) | Ok("") if !vulkan_off => &[true, false],
+        Err(_) | Ok("") => &[false],
+        _ => &[],
     }
 }
 
@@ -1042,6 +1050,182 @@ fn vulkan_driver_globs(drm: &std::path::Path) -> Option<String> {
         }
     }
     (!globs.is_empty()).then(|| globs.join(","))
+}
+
+/// Tells [`preload_vulkan_driver`]'s thread that the renderer is prepared:
+/// it then lets go of its Vulkan instance.
+static VULKAN_PRELOADED: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Loads the Vulkan driver GSK is about to draw with on a thread of its
+/// own while GTK starts, instead of on the main thread before the first
+/// window draws ([`prepare_renderer`]): most of the display's Vulkan
+/// instance is the dynamic linker loading and relocating the driver and
+/// what it links (RADV: 20 MB, and LLVM's 130 MB; with Nix's `BIND_NOW`
+/// every symbol is bound at load), ~14 ms of a warm start's ~19 ms on a
+/// Radeon RX 9070, more from a cold disk. An instance made here, held until
+/// the renderer is prepared, keeps the driver loaded: GSK's own instance
+/// finds it in memory, and the GPU open. The load also ends before the
+/// engine thread starts, which otherwise waits for the main thread's (glibc
+/// holds its loader locks while it relocates, and a thread taking one, to
+/// start a thread or register a thread-local destructor, waits for it).
+/// Only where GTK tries Vulkan first and has it (`libvulkan.so.1` loaded
+/// with GTK). ~12 ms off the first frame and ~7 ms off the first content
+/// frame of a warm start there.
+fn preload_vulkan_driver() {
+    if renderer_candidates().first() != Some(&true) {
+        return;
+    }
+    // Once GTK has opened the display: before, its start makes threads
+    // (fontconfig's, the bus's) and loads its input method modules, each of
+    // which would wait for the whole load. GDK's
+    // display manager cannot be asked before `gtk_init`: the display's
+    // `opened` signal is watched by its type instead.
+    use glib::gobject_ffi;
+    unsafe extern "C" fn opened(
+        _: *mut gobject_ffi::GSignalInvocationHint,
+        _: std::ffi::c_uint,
+        _: *const gobject_ffi::GValue,
+        _: glib::ffi::gpointer,
+    ) -> glib::ffi::gboolean {
+        spawn_vulkan_preload();
+        // Once.
+        glib::ffi::GFALSE
+    }
+    // SAFETY: GdkDisplay's type and class (registering a type and its
+    // signals needs no display); the hook runs on the main thread, where
+    // GTK opens the display.
+    unsafe {
+        let ty = gtk::gdk::ffi::gdk_display_get_type();
+        let class = gobject_ffi::g_type_class_ref(ty);
+        let signal = gobject_ffi::g_signal_lookup(c"opened".as_ptr(), ty);
+        gobject_ffi::g_type_class_unref(class);
+        if signal != 0 {
+            gobject_ffi::g_signal_add_emission_hook(
+                signal,
+                0,
+                Some(opened),
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+    }
+}
+
+fn spawn_vulkan_preload() {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("nsh-vk-preload".into())
+        .spawn(move || {
+            nsh_engine::perf::startup_mark("vk_preload", format_args!(""));
+            let instance = vulkan::Instance::new();
+            nsh_engine::perf::startup_mark(
+                "vk_preloaded",
+                format_args!("ok={}", instance.is_some()),
+            );
+            // Until the renderer is prepared (or the app ends).
+            let _ = wait.recv();
+            drop(instance);
+        });
+    if spawned.is_ok() {
+        *VULKAN_PRELOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
+    }
+}
+
+/// Lets [`preload_vulkan_driver`]'s instance go, once GSK has its own.
+fn finish_vulkan_preload() {
+    VULKAN_PRELOADED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+}
+
+/// The few Vulkan calls [`preload_vulkan_driver`] makes, through the loader
+/// GTK links (no new library is loaded for them).
+mod vulkan {
+    use std::ffi::{c_char, c_void};
+
+    #[repr(C)]
+    struct InstanceCreateInfo {
+        s_type: i32,
+        next: *const c_void,
+        flags: u32,
+        application: *const c_void,
+        layer_count: u32,
+        layers: *const *const c_char,
+        extension_count: u32,
+        extensions: *const *const c_char,
+    }
+    const STRUCTURE_TYPE_INSTANCE_CREATE_INFO: i32 = 1;
+    type CreateInstance =
+        unsafe extern "C" fn(*const InstanceCreateInfo, *const c_void, *mut *mut c_void) -> i32;
+    type DestroyInstance = unsafe extern "C" fn(*mut c_void, *const c_void);
+    type EnumeratePhysicalDevices =
+        unsafe extern "C" fn(*mut c_void, *mut u32, *mut *mut c_void) -> i32;
+
+    /// An instance with no layers or extensions: enough for the loader to
+    /// load the drivers.
+    pub(super) struct Instance {
+        handle: *mut c_void,
+        destroy: DestroyInstance,
+    }
+
+    // SAFETY: a Vulkan instance may be used from any thread, one at a time.
+    unsafe impl Send for Instance {}
+
+    impl Instance {
+        /// The drivers open the GPUs too (GSK's instance then finds them
+        /// open: libdrm keeps one device per GPU and process).
+        pub(super) fn new() -> Option<Self> {
+            // SAFETY: `dlopen`/`dlsym` with NUL-terminated names; the
+            // functions have the Vulkan API's signatures; RTLD_NOLOAD only
+            // finds the loader if GTK loaded it.
+            unsafe {
+                let loader = libc::dlopen(
+                    c"libvulkan.so.1".as_ptr(),
+                    libc::RTLD_NOW | libc::RTLD_NOLOAD,
+                );
+                if loader.is_null() {
+                    return None;
+                }
+                let create = libc::dlsym(loader, c"vkCreateInstance".as_ptr());
+                let destroy = libc::dlsym(loader, c"vkDestroyInstance".as_ptr());
+                let enumerate = libc::dlsym(loader, c"vkEnumeratePhysicalDevices".as_ptr());
+                if create.is_null() || destroy.is_null() || enumerate.is_null() {
+                    return None;
+                }
+                let create: CreateInstance = std::mem::transmute(create);
+                let info = InstanceCreateInfo {
+                    s_type: STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                    next: std::ptr::null(),
+                    flags: 0,
+                    application: std::ptr::null(),
+                    layer_count: 0,
+                    layers: std::ptr::null(),
+                    extension_count: 0,
+                    extensions: std::ptr::null(),
+                };
+                let mut handle = std::ptr::null_mut();
+                if create(&info, std::ptr::null(), &mut handle) != 0 || handle.is_null() {
+                    return None;
+                }
+                let enumerate: EnumeratePhysicalDevices = std::mem::transmute(enumerate);
+                let mut count = 0u32;
+                enumerate(handle, &mut count, std::ptr::null_mut());
+                Some(Self {
+                    handle,
+                    destroy: std::mem::transmute::<*mut c_void, DestroyInstance>(destroy),
+                })
+            }
+        }
+    }
+
+    impl Drop for Instance {
+        fn drop(&mut self) {
+            // SAFETY: the instance this made, used by no other thread.
+            unsafe { (self.destroy)(self.handle, std::ptr::null()) };
+        }
+    }
 }
 
 /// Keeps GTK off the desktop portal for the run when none runs at start.

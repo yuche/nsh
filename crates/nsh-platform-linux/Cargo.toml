@@ -82,6 +82,8 @@ nsh-core = { workspace = true, features = ["animation-gif"] }
 nsh-engine.workspace = true
 nsh-base.workspace = true
 gtk4.workspace = true
+# `dlopen` of the Vulkan loader GTK already loaded (`app::preload_vulkan_driver`).
+libc.workspace = true
 # GStreamer, for sounds, loaded at run time (`src/gst.rs`).
 libloading = { workspace = true, optional = true }
 # GIF, and WebP with the feature `webp`, which GDK cannot decode without
