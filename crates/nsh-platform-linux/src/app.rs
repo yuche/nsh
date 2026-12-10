@@ -1075,6 +1075,27 @@ fn preload_vulkan_driver() {
         return;
     }
     let devices = mode == "devices";
+    if mode == "early" {
+        spawn_vulkan_preload(devices);
+        return;
+    }
+    // Once GTK has opened the display: before, its start makes threads
+    // (fontconfig's, the bus's) and loads its input method modules, each of
+    // which would wait for the whole load (glibc holds its loader locks
+    // while it relocates, and a new thread takes one for its TLS).
+    // SAFETY: GDK's display manager singleton, made on the main thread
+    // before GTK starts (it reads `GDK_BACKEND`, as `gtk_init` would).
+    let manager: gtk::gdk::DisplayManager =
+        unsafe { glib::translate::from_glib_none(gtk::gdk::ffi::gdk_display_manager_get()) };
+    let once = std::cell::Cell::new(true);
+    manager.connect_display_opened(move |_, _| {
+        if once.replace(false) {
+            spawn_vulkan_preload(devices);
+        }
+    });
+}
+
+fn spawn_vulkan_preload(devices: bool) {
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("nsh-vk-preload".into())
