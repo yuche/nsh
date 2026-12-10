@@ -661,7 +661,10 @@ pub(crate) fn environment_applied(surface: &Surface) {
     // GTK 4.20+ themes follow this one rather than the above. Setting it
     // makes GTK stop following the portal, which this module does itself.
     let want = if dark { "dark" } else { "light" };
-    if interface_scheme(&settings).is_some_and(|scheme| scheme != want)
+    // GTK's own `default` (no preference) already draws the theme light:
+    // setting `light` over it would reload the whole theme (~8 ms on the
+    // main thread before the first window draws) to draw the same.
+    if interface_scheme(&settings).is_some_and(|scheme| scheme != want && !(scheme == "default" && !dark))
         && let Some(pspec) = settings.find_property(INTERFACE_SCHEME)
         && let Some(class) = glib::EnumClass::with_type(pspec.value_type())
         && let Some(value) = class.to_value_by_nick(want)
