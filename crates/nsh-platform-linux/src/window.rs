@@ -2047,14 +2047,20 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
     if width <= 0 || height <= 0 {
         return None;
     }
+    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    Some(unshown_state(width, height, mode))
+}
+
+/// The state of a main window never shown, of default size `width` ×
+/// `height`, in `mode` ([`state_before_show`]).
+pub(crate) fn unshown_state(width: i32, height: i32, mode: WindowMode) -> WindowState {
     let bounds = Bounds::new(
         point(Points(0.0), Points(0.0)),
         size(Points(width as f32), Points(height as f32)),
     );
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, bounds));
     state.visible = false;
-    Some(state)
+    state
 }
 
 /// Follows the main window's state (once per window: `chrome`'s watch).
@@ -2651,6 +2657,12 @@ pub(crate) fn displays() -> Vec<Display> {
     let Some(display) = gdk::Display::default() else {
         return Vec::new();
     };
+    displays_of(&display)
+}
+
+/// [`displays`] of `display` (also while GTK opens it, before it is the
+/// default one).
+pub(crate) fn displays_of(display: &gdk::Display) -> Vec<Display> {
     let monitors = display.monitors();
     (0..monitors.n_items())
         .filter_map(|i| monitors.item(i).and_downcast::<gdk::Monitor>())

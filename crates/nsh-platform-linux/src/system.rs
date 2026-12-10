@@ -565,6 +565,77 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface, appearance());
 }
 
+/// The environment a standalone app's surface will start with
+/// ([`init_environment`] of [`crate::run_app`]'s view, whose root is not
+/// shown yet), read from `display` while GTK opens it, before GTK's
+/// settings are there: the desktop's settings as the display has them, the
+/// first monitor's scale, `app`, the app's appearance.
+pub(crate) fn guess_environment(
+    display: &gdk::Display,
+    app: nsh_core::platform::Appearance,
+) -> Environment {
+    let setting = |name: &str| display_setting(display, name);
+    let int = |value: &glib::Value| {
+        value
+            .get::<i32>()
+            .ok()
+            .or_else(|| glib::EnumValue::from_value(value).map(|(_, v)| v.value()))
+    };
+    // `GtkInterfaceColorScheme`: 2 is `dark`.
+    let dark = setting(INTERFACE_SCHEME)
+        .and_then(|v| int(&v))
+        .is_some_and(|scheme| scheme == 2);
+    let mut env = crate::app::initial_environment();
+    env.color_scheme = app.resolve(if dark {
+        ColorScheme::Dark
+    } else {
+        ColorScheme::Light
+    });
+    env.locale = LOCALE.with(|l| *l);
+    env.locale_settings = locale_settings();
+    env.font_scale = setting("gtk-xft-dpi")
+        .and_then(|v| int(&v))
+        .map_or(1.0, font_scale);
+    env.reduce_motion = setting("gtk-enable-animations")
+        .and_then(|v| v.get::<bool>().ok())
+        .is_some_and(|animations| !animations);
+    // SAFETY: GTK's gettext domain is bound before it opens the display.
+    env.rtl = unsafe { gtk::ffi::gtk_get_locale_direction() } == gtk::ffi::GTK_TEXT_DIR_RTL;
+    env.screen_reader = SYSTEM.with(|s| s.borrow().screen_reader);
+    // An unrealized widget's: the first monitor's.
+    let monitors = display.monitors();
+    env.pixel_ratio = monitors
+        .item(0)
+        .and_downcast::<gdk::Monitor>()
+        .map_or(1.0, |m| m.scale_factor() as f32);
+    env.os_version = OS_VERSION.with(|v| *v);
+    env.safe_area = Edges::default();
+    env.keyboard_height = px(0.0);
+    env.lifecycle = lifecycle_of(false, crate::session::ending(), || false);
+    env
+}
+
+/// GTK setting `name` as `display` has it from the desktop (what
+/// GtkSettings takes over its defaults and `settings.ini`), in the type of
+/// GtkSettings' property, as GtkSettings asks for it: readable while GTK
+/// opens the display, before its settings exist.
+pub(crate) fn display_setting(display: &gdk::Display, name: &str) -> Option<glib::Value> {
+    use glib::translate::{ToGlibPtr, ToGlibPtrMut};
+    let class = glib::Class::<gtk::Settings>::from_type(gtk::Settings::static_type())?;
+    let ty = class.find_property(name)?.value_type();
+    let mut value = glib::Value::from_type(ty);
+    // SAFETY: `value` holds the property's type, which the display's
+    // settings are written in.
+    let found = unsafe {
+        gdk::ffi::gdk_display_get_setting(
+            display.to_glib_none().0,
+            name.to_glib_none().0,
+            value.to_glib_none_mut().0,
+        )
+    };
+    (found != glib::ffi::GFALSE).then_some(value)
+}
+
 /// Builds the next [`Environment`] for `surface` from `appearance` and the
 /// current system state (before host overrides).
 fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {

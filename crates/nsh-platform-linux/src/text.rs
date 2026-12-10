@@ -771,6 +771,28 @@ fn font_rendering() -> FontRendering {
         .unwrap_or_default()
 }
 
+/// Whether text is laid out with the default font rendering: what an
+/// engine started before GTK's settings could be read used
+/// ([`crate::surface::start_detached`]).
+pub(crate) fn font_rendering_is_default() -> bool {
+    font_rendering() == FontRendering::default()
+}
+
+/// The UI font family ([`ui_family`]) as GTK will have it, read from
+/// `display` while GTK starts (its settings are not there yet): the
+/// desktop's (`gtk-font-name` of the display's settings) else GTK's
+/// default. A `settings.ini` that names one is not read: the font then
+/// differs from [`ui_family`]'s, which [`crate::surface::Surface::adopt`]
+/// tells.
+pub(crate) fn guess_ui_family(display: &gtk::gdk::Display) -> Arc<str> {
+    crate::system::display_setting(display, "gtk-font-name")
+        .and_then(|value| value.get::<Option<String>>().ok().flatten())
+        .or_else(|| Some("Sans 10".to_owned()))
+        .and_then(|name| pango::FontDescription::from_string(&name).family())
+        .filter(|f| !f.is_empty())
+        .map_or_else(|| "sans-serif".into(), |f| f.as_str().into())
+}
+
 /// Reads the desktop's font rendering settings, on the main thread,
 /// before an engine starts. With `gtk-font-rendering=manual` GTK draws
 /// its text with `gtk-xft-hintstyle`, `gtk-xft-antialias` and

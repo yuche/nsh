@@ -237,6 +237,78 @@ impl MountSink for Sink {
     }
 }
 
+/// A key for a surface to come ([`Surface::with_key`]).
+pub(crate) fn reserve_key() -> u64 {
+    NEXT_KEY.fetch_add(1, Ordering::Relaxed)
+}
+
+/// An engine started before its surface ([`start_detached`]), and what it
+/// started with, for [`Surface::adopt`] to check.
+pub(crate) struct Detached {
+    key: u64,
+    engine: Engine,
+    rx: Receiver<Message>,
+    pending: Arc<AtomicBool>,
+    environment: Environment,
+    family: Arc<str>,
+    displays: Vec<nsh_core::desktop::Display>,
+}
+
+impl Detached {
+    /// The key of the surface it is for ([`Surface::with_key`]).
+    pub(crate) fn key(&self) -> u64 {
+        self.key
+    }
+}
+
+/// Starts `config`'s app for the surface `key` will be
+/// ([`Surface::with_key`]) before that surface exists, with `config`'s
+/// environment, `family` for text without a font of its own, and
+/// `displays`: what it sends waits for the surface ([`Surface::adopt`]).
+pub(crate) fn start_detached(
+    key: u64,
+    mut config: EngineConfig,
+    family: Arc<str>,
+    displays: Vec<nsh_core::desktop::Display>,
+) -> Option<Detached> {
+    let environment = config.environment;
+    config.viewport = Size::new(environment.window.width, environment.window.height);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let pending = Arc::new(AtomicBool::new(false));
+    let sink = Sink {
+        key,
+        tx,
+        pending: pending.clone(),
+    };
+    let text_family = family.clone();
+    let shown = displays.clone();
+    let setup = move |control: &EngineControl| {
+        if !shown.is_empty() {
+            control.set_displays(shown);
+        }
+    };
+    match Engine::start_with(
+        config,
+        move || PangoTextEngine::new(text_family),
+        sink,
+        setup,
+    ) {
+        Ok(engine) => Some(Detached {
+            key,
+            engine,
+            rx,
+            pending,
+            environment,
+            family,
+            displays,
+        }),
+        Err(err) => {
+            log::warn!("cannot start the engine early: {err}");
+            None
+        }
+    }
+}
+
 /// Called when the app reports a fatal error (development hosts show it).
 pub(crate) type ErrorHandler = Box<dyn Fn(&str)>;
 
@@ -418,7 +490,12 @@ impl Surface {
 
     /// A surface with no app yet.
     pub(crate) fn new(environment: Environment) -> Rc<Surface> {
-        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        Self::with_key(environment, reserve_key())
+    }
+
+    /// [`Surface::new`] with `key`, from [`reserve_key`]: the key of the
+    /// engine started for it before it existed ([`start_detached`]).
+    pub(crate) fn with_key(environment: Environment, key: u64) -> Rc<Surface> {
         let root = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
         root.set_hexpand(true);
         root.set_vexpand(true);
@@ -663,6 +740,103 @@ impl Surface {
                 crate::window::watch_displays(self);
             }
             Err(err) => log::error!("cannot start the engine: {err}"),
+        }
+    }
+
+    /// Takes `detached`, the engine [`start_detached`] started for this
+    /// surface's app before the surface existed, in place of starting
+    /// `config` ([`Surface::start`]): its environment, UI font and displays
+    /// were read from the display GTK had just opened. What differs from
+    /// the surface's own now reaches it as a change (the environment, the
+    /// displays); a UI font or font rendering of its text engine that
+    /// differs, or anything the engine should have had before the app's
+    /// code first ran (an embedding app's tokens, URLs), starts `config`
+    /// instead.
+    pub(crate) fn adopt(self: &Rc<Self>, detached: Detached, config: EngineConfig) {
+        let family = crate::text::ui_family();
+        crate::text::read_font_rendering();
+        #[cfg(feature = "dev")]
+        let tested = self.test_model.borrow().is_some();
+        #[cfg(not(feature = "dev"))]
+        let tested = false;
+        let unfit = if detached.key != self.key {
+            Some("key".to_owned())
+        } else if family != detached.family {
+            Some(format!(
+                "ui_family guessed={:?} actual={family:?}",
+                detached.family
+            ))
+        } else if !crate::text::font_rendering_is_default() {
+            Some("font_rendering".to_owned())
+        } else if self.host_tokens.borrow().is_some() {
+            Some("tokens".to_owned())
+        } else if !self.pending_links.borrow().is_empty() {
+            Some("links".to_owned())
+        } else if tested {
+            Some("test".to_owned())
+        } else {
+            None
+        };
+        if let Some(why) = unfit {
+            log::debug!(
+                "the engine started with GTK does not fit its view ({why}): starting it again"
+            );
+            nsh_engine::perf::startup_mark("prestart_discarded", format_args!("why={why}"));
+            // Its thread may be running the app's code: joined elsewhere.
+            let engine = detached.engine;
+            let _ = std::thread::Builder::new()
+                .name("nsh-engine-drop".into())
+                .spawn(move || drop(engine));
+            self.start(config);
+            return;
+        }
+        self.stop();
+        *self.access.borrow_mut() = Arc::new(match &config.app {
+            nsh_engine::App::Js(bundle) => bundle.policy.access(),
+            nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
+        });
+        let Detached {
+            engine,
+            rx,
+            pending,
+            environment,
+            displays,
+            ..
+        } = detached;
+        *self.rx.borrow_mut() = Some(rx);
+        *self.pending.borrow_mut() = pending.clone();
+        crate::image::set_disk_cache(self, engine.image_cache());
+        *self.media_files.borrow_mut() = engine.media_files();
+        let control = engine.control();
+        if let Some(fps) = &*self.fps.borrow() {
+            control.set_perf_monitor(Some(fps.monitor.clone()));
+        }
+        let env = self.environment.get();
+        if env != environment {
+            nsh_engine::perf::startup_mark(
+                "prestart_environment",
+                format_args!("guessed={environment:?} actual={env:?}"),
+            );
+            control.set_environment(env);
+        }
+        let actual = crate::window::displays();
+        if actual != displays {
+            nsh_engine::perf::startup_mark("prestart_displays", format_args!(""));
+            control.set_displays(actual);
+        }
+        *self.control.borrow_mut() = Some(control);
+        *self.engine.borrow_mut() = Some(engine);
+        crate::window::watch_displays(self);
+        nsh_engine::perf::startup_mark("prestart_adopted", format_args!(""));
+        // A message sent before this surface existed may have found no one
+        // to wake.
+        if pending.load(Ordering::Acquire) {
+            let key = self.key;
+            glib::MainContext::default().invoke_with_priority(DRAIN_PRIORITY, move || {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.drain();
+                }
+            });
         }
     }
 

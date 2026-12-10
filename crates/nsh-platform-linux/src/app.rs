@@ -295,7 +295,16 @@ impl AppView {
     /// GTK style-sheet installation runs in parallel with the engine's first
     /// commit.
     fn new_inner(options: AppOptions, defer_install: bool) -> Rc<AppView> {
-        let surface = Surface::new(initial_environment());
+        Self::new_keyed(options, defer_install, None)
+    }
+
+    /// [`AppView::new_inner`] whose surface has `key`, the key of an engine
+    /// started for it already ([`crate::surface::start_detached`]).
+    fn new_keyed(options: AppOptions, defer_install: bool, key: Option<u64>) -> Rc<AppView> {
+        let surface = match key {
+            Some(key) => Surface::with_key(initial_environment(), key),
+            None => Surface::new(initial_environment()),
+        };
         surface.appearance.set(options.appearance);
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&crate::surface::widget(&surface)));
@@ -368,6 +377,12 @@ impl AppView {
 
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
+        self.load_detached(app, None);
+    }
+
+    /// [`AppView::load`], taking `detached`, the engine started for `app`
+    /// before this view existed ([`crate::surface::Surface::adopt`]), if any.
+    fn load_detached(&self, app: App, detached: Option<crate::surface::Detached>) {
         let access = match &app {
             App::Js(bundle) => bundle.policy.access(),
             // Native code reaches what the platform allows.
@@ -375,46 +390,21 @@ impl AppView {
         };
         self.surface.native.set_access(Arc::new(access));
         let options = self.options.borrow();
-        let config = EngineConfig {
+        let config = engine_config(
+            &options,
             app,
-            viewport: nsh_core::Size::new(px(0.0), px(0.0)),
-            trace: options.trace,
-            content_culling: true,
-            // Without `net`, `fetch` rejects and remote images fail.
-            #[cfg(feature = "net")]
-            network: Some(nsh_engine::net::network()),
-            #[cfg(not(feature = "net"))]
-            network: None,
-            websocket: None,
-            refuse_connections: None,
-            filesystem: None,
-            assets: Some(Arc::new(AssetReader(options.asset_base.clone()))),
-            environment: self.surface.environment.get(),
-            // NSH draws no header: a page's `header` sits at its top.
-            header_heights: nsh_core::NO_NATIVE_HEADER,
-            limits: options.limits,
-            ui_sets: ui_sets(),
-            runtime: None,
-            support_dir: nsh_engine::support_dir(),
-            data_dir: options.data_dir.clone(),
-            cache: options.cache.clone(),
-            storage: options.storage.clone(),
-            clock: Default::default(),
-            context: self.root_context(),
-            pinned: Default::default(),
-            clipboard: None,
-            host: options.host.clone(),
-            picker: None,
-            audio: None,
-            // Windows of the app's own are this backend's (`crate::window`).
-            windows: None,
-            login_item: self.login_item(&options),
-        };
+            self.surface.environment.get(),
+            self.root_context(),
+            self.login_item(&options),
+        );
         crate::image::set_asset_base(&self.surface, options.asset_base.clone());
         self.surface
             .native
             .set_asset_base(options.asset_base.clone());
-        self.surface.start(config);
+        match detached {
+            Some(detached) => self.surface.adopt(detached, config),
+            None => self.surface.start(config),
+        }
     }
 
     /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
@@ -437,12 +427,7 @@ impl AppView {
         &self,
         options: &AppOptions,
     ) -> Option<Arc<dyn nsh_core::desktop::LoginItemBackend>> {
-        (options.login_item && self.surface.standalone.get()).then(|| {
-            Arc::new(crate::login_item::LoginItem::new(
-                &options.app_id,
-                &options.title,
-            )) as Arc<dyn nsh_core::desktop::LoginItemBackend>
-        })
+        login_item(options, self.surface.standalone.get())
     }
 
     /// Where `asset:/` URIs resolve from now on.
@@ -515,7 +500,66 @@ impl AppView {
     }
 }
 
-fn initial_environment() -> Environment {
+/// [`AppView::login_item`] of a view, `standalone` or not.
+fn login_item(
+    options: &AppOptions,
+    standalone: bool,
+) -> Option<Arc<dyn nsh_core::desktop::LoginItemBackend>> {
+    (options.login_item && standalone).then(|| {
+        Arc::new(crate::login_item::LoginItem::new(
+            &options.app_id,
+            &options.title,
+        )) as Arc<dyn nsh_core::desktop::LoginItemBackend>
+    })
+}
+
+/// The engine's configuration for `app` in a view with `options`, starting
+/// in `environment` ([`AppView::load`]).
+fn engine_config(
+    options: &AppOptions,
+    app: App,
+    environment: Environment,
+    context: nsh_core::element::EngineContext,
+    login_item: Option<Arc<dyn nsh_core::desktop::LoginItemBackend>>,
+) -> EngineConfig {
+    EngineConfig {
+        app,
+        viewport: nsh_core::Size::new(px(0.0), px(0.0)),
+        trace: options.trace,
+        content_culling: true,
+        // Without `net`, `fetch` rejects and remote images fail.
+        #[cfg(feature = "net")]
+        network: Some(nsh_engine::net::network()),
+        #[cfg(not(feature = "net"))]
+        network: None,
+        websocket: None,
+        refuse_connections: None,
+        filesystem: None,
+        assets: Some(Arc::new(AssetReader(options.asset_base.clone()))),
+        environment,
+        // NSH draws no header: a page's `header` sits at its top.
+        header_heights: nsh_core::NO_NATIVE_HEADER,
+        limits: options.limits,
+        ui_sets: ui_sets(),
+        runtime: None,
+        support_dir: nsh_engine::support_dir(),
+        data_dir: options.data_dir.clone(),
+        cache: options.cache.clone(),
+        storage: options.storage.clone(),
+        clock: Default::default(),
+        context,
+        pinned: Default::default(),
+        clipboard: None,
+        host: options.host.clone(),
+        picker: None,
+        audio: None,
+        // Windows of the app's own are this backend's (`crate::window`).
+        windows: None,
+        login_item,
+    }
+}
+
+pub(crate) fn initial_environment() -> Environment {
     Environment {
         window: nsh_core::Size::new(nsh_core::geometry::px(0.0), nsh_core::geometry::px(0.0)),
         color_scheme: ColorScheme::Light,
@@ -703,6 +747,7 @@ pub fn run_app_linked(source: AppSource, mut options: AppOptions) -> glib::ExitC
     } else {
         Vec::new()
     };
+    let prestarted = prestart(&source, &options, &args);
     let shown: Rc<RefCell<Option<Shown>>> = Rc::default();
     let shown_open = shown.clone();
     // The URLs the app was launched with: the view gets them before its app
@@ -831,7 +876,13 @@ pub fn run_app_linked(source: AppSource, mut options: AppOptions) -> glib::ExitC
             }
         });
         nsh_engine::perf::startup_mark("host_window_built", format_args!(""));
-        let view = AppView::new_inner(options.clone(), true);
+        // The engine started while GTK did, if it did ([`prestart`]).
+        let detached = prestarted.borrow_mut().take();
+        let view = AppView::new_keyed(
+            options.clone(),
+            true,
+            detached.as_ref().map(crate::surface::Detached::key),
+        );
         nsh_engine::perf::startup_mark("view_created", format_args!(""));
         // Before the launch attributes apply: the main window is the app's.
         view.surface.standalone.set(true);
@@ -861,7 +912,7 @@ pub fn run_app_linked(source: AppSource, mut options: AppOptions) -> glib::ExitC
         }
         nsh_engine::perf::startup_mark("launch_main_done", format_args!(""));
         match app_of {
-            Ok(app) => view.load(app),
+            Ok(app) => view.load_detached(app, detached),
             #[cfg(feature = "dev")]
             Err(url) => crate::dev::start(&view, url),
             // Only a dev server is no app.
@@ -1091,19 +1142,61 @@ fn preload_vulkan_driver() {
     }
     // Once GTK has opened the display: before, its start makes threads
     // (fontconfig's, the bus's) and loads its input method modules, each of
-    // which would wait for the whole load. GDK's
-    // display manager cannot be asked before `gtk_init`: the display's
-    // `opened` signal is watched by its type instead.
-    use glib::gobject_ffi;
+    // which would wait for the whole load.
+    when_display_opens(false, |_| spawn_vulkan_preload());
+}
+
+/// What runs once GTK has opened its display ([`when_display_opens`]).
+type OnDisplayOpened = Box<dyn FnOnce(&gtk::gdk::Display)>;
+
+thread_local! {
+    /// [`when_display_opens`]'s, once its hook is in.
+    static DISPLAY_OPENED: RefCell<Option<Vec<OnDisplayOpened>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the display once GTK has opened it, in `gtk_init` (before
+/// GTK's own setup of it, its settings, its theme), on the main thread;
+/// `first`: before what is there to run already. GDK's display manager
+/// cannot be asked before `gtk_init`: the display's `opened` signal is
+/// watched by its type instead.
+fn when_display_opens(first: bool, f: impl FnOnce(&gtk::gdk::Display) + 'static) {
+    use glib::{gobject_ffi, translate::FromGlibPtrNone};
     unsafe extern "C" fn opened(
         _: *mut gobject_ffi::GSignalInvocationHint,
-        _: std::ffi::c_uint,
-        _: *const gobject_ffi::GValue,
+        n: std::ffi::c_uint,
+        values: *const gobject_ffi::GValue,
         _: glib::ffi::gpointer,
     ) -> glib::ffi::gboolean {
-        spawn_vulkan_preload();
+        // SAFETY: the signal's instance, a `GdkDisplay`, is its first value.
+        let display = (n > 0).then(|| unsafe {
+            gtk::gdk::Display::from_glib_none(
+                gobject_ffi::g_value_get_object(values) as *mut gtk::gdk::ffi::GdkDisplay
+            )
+        });
+        let queued = DISPLAY_OPENED
+            .with(|q| q.borrow_mut().take())
+            .unwrap_or_default();
+        if let Some(display) = display {
+            for f in queued {
+                f(&display);
+            }
+        }
         // Once.
         glib::ffi::GFALSE
+    }
+    let hooked = DISPLAY_OPENED.with(|q| {
+        let mut q = q.borrow_mut();
+        let hooked = q.is_some();
+        let queued = q.get_or_insert_with(Vec::new);
+        if first {
+            queued.insert(0, Box::new(f));
+        } else {
+            queued.push(Box::new(f));
+        }
+        hooked
+    });
+    if hooked {
+        return;
     }
     // SAFETY: GdkDisplay's type and class (registering a type and its
     // signals needs no display); the hook runs on the main thread, where
@@ -1123,6 +1216,70 @@ fn preload_vulkan_driver() {
             );
         }
     }
+}
+
+/// Starts the engine of `source`'s app while GTK starts, rather than once
+/// it has (the window's `activate`): from when GTK has opened the display
+/// (~6 ms into its ~20 ms start on a warm desktop), with the environment,
+/// UI font and displays read from it, for the view `run_app` makes to take
+/// ([`crate::surface::Surface::adopt`]). The app's code then runs and lays
+/// out its first content (~35 ms for a code viewer's file) beside GTK's
+/// start and the window's setup. A JS app's only, launched without URLs or
+/// files to hand it first (`args`): GApplication has decided by then that
+/// this process runs it (not another instance of it). `NSH_PRESTART=0`
+/// turns it off.
+fn prestart(
+    source: &AppSource,
+    options: &AppOptions,
+    args: &[String],
+) -> Rc<RefCell<Option<crate::surface::Detached>>> {
+    let slot: Rc<RefCell<Option<crate::surface::Detached>>> = Rc::default();
+    let AppSource::Bundle(bundle) = source else {
+        return slot;
+    };
+    if args.len() > 1 || std::env::var_os("NSH_PRESTART").is_some_and(|v| v == "0") {
+        return slot;
+    }
+    let app = App::Js(bundle.clone());
+    // The hidden main window `activate` makes, as the app is laid out in it
+    // ([`crate::window::launch_hidden`]): at its default size, unless it
+    // restores the last run's bounds or opens maximized or full screen.
+    let launch = app.main_window().cloned().unwrap_or_default();
+    if launch.restore_bounds
+        || launch.default_mode.unwrap_or_default() != nsh_core::desktop::WindowMode::Normal
+    {
+        return slot;
+    }
+    let (width, height) = launch.default_size.map_or(options.size, |s| {
+        (s.width.0.round() as i32, s.height.0.round() as i32)
+    });
+    let options = options.clone();
+    let started = slot.clone();
+    // Before the Vulkan driver's load, which holds the loader's locks a
+    // starting thread takes.
+    when_display_opens(true, move |display| {
+        nsh_engine::perf::startup_mark("prestart", format_args!(""));
+        let mut environment = crate::system::guess_environment(display, options.appearance);
+        let (width, height) = (width.max(1), height.max(1));
+        environment.window = nsh_core::Size::new(px(width as f32), px(height as f32));
+        environment.window_state = Some(crate::window::unshown_state(
+            width,
+            height,
+            nsh_core::desktop::WindowMode::Normal,
+        ));
+        let family = crate::text::guess_ui_family(display);
+        let displays = crate::window::displays_of(display);
+        let config = engine_config(
+            &options,
+            app,
+            environment,
+            nsh_core::element::EngineContext::default(),
+            login_item(&options, true),
+        );
+        let key = crate::surface::reserve_key();
+        *started.borrow_mut() = crate::surface::start_detached(key, config, family, displays);
+    });
+    slot
 }
 
 fn spawn_vulkan_preload() {
