@@ -667,7 +667,8 @@ pub fn run_app_linked(source: AppSource, mut options: AppOptions) -> glib::ExitC
     select_vulkan_drivers();
     preload_vulkan_driver();
     fill_data_dirs();
-    skip_idle_portal();
+    // Kept for the run: GTK and the app's registration take this connection.
+    let _session_bus = skip_idle_portal();
     nsh_engine::perf::startup_mark("portal_checked", format_args!(""));
     // X11's WM_CLASS comes from the program name: the app's id, as the
     // `StartupWMClass` of the `.desktop` file `nsh package` writes (Wayland's
@@ -1413,19 +1414,27 @@ mod vulkan {
 /// portal, and follows its changes off the start's critical path; so do
 /// global shortcuts (`crate::global_shortcut`). `gtk_disable_portals` is
 /// GTK 4.18's: before it GTK waits as it did.
-fn skip_idle_portal() {
+///
+/// Returns the session bus it asked, for the caller to keep until GTK holds
+/// it (the app's registration): the process then has one connection.
+/// Dropped here, the bus closes and GTK opens another: one more connection
+/// to set up, and one more signal for xdg-desktop-portal 1.20 to work
+/// through before it answers GTK's first ask. That portal keeps a
+/// `NameOwnerChanged` subscription for every app that ever registered with
+/// it, so on a long-running session the extra signal costs: 13–21 ms
+/// against 7–11 ms for a minimal GTK app's first ask after a night of
+/// benchmark launches, nothing measurable on a freshly started portal.
+fn skip_idle_portal() -> Option<gtk::gio::DBusConnection> {
     const PORTAL: &str = "org.freedesktop.portal.Desktop";
     // A sandboxed app always reaches the portal through the sandbox's bus;
     // `GDK_DEBUG` decides for GTK when it names the portals.
     if std::path::Path::new("/.flatpak-info").exists()
         || std::env::var("GDK_DEBUG").is_ok_and(|d| d.contains("portals"))
     {
-        return;
+        return None;
     }
-    let Ok(bus) = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE)
-    else {
-        return;
-    };
+    let bus =
+        gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE).ok()?;
     // `NameHasOwner` answers from the bus itself, without starting anything.
     let owned = bus
         .call_sync(
@@ -1443,7 +1452,7 @@ fn skip_idle_portal() {
         .and_then(|reply| reply.get::<(bool,)>())
         .is_none_or(|(owned,)| owned);
     if owned {
-        return;
+        return Some(bus);
     }
     #[link(name = "dl")]
     unsafe extern "C" {
@@ -1455,14 +1464,14 @@ fn skip_idle_portal() {
     // SAFETY: a null handle is glibc's `RTLD_DEFAULT` (the process' loaded
     // libraries, GTK's among them).
     let disable = unsafe { dlsym(std::ptr::null_mut(), c"gtk_disable_portals".as_ptr()) };
-    if disable.is_null() {
-        return;
+    if !disable.is_null() {
+        // SAFETY: `void gtk_disable_portals (void)`, called before GTK starts.
+        unsafe {
+            let disable: unsafe extern "C" fn() = std::mem::transmute(disable);
+            disable();
+        }
     }
-    // SAFETY: `void gtk_disable_portals (void)`, called before GTK starts.
-    unsafe {
-        let disable: unsafe extern "C" fn() = std::mem::transmute(disable);
-        disable();
-    }
+    Some(bus)
 }
 
 /// Gives the app the `XDG_DATA_DIRS` a desktop session would when whatever
