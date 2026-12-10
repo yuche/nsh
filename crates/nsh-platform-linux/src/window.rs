@@ -770,6 +770,11 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         if window.renderer().is_some() {
             crate::app::release_prepared_renderer();
         }
+        // The host's root, which logs it otherwise, is never shown when the
+        // app opens windows of its own: the first frame is one of theirs.
+        if let Some(clock) = window.frame_clock() {
+            crate::fps::log_first_frame(&clock);
+        }
         let Some(gdk_surface) = window.surface() else {
             return;
         };
