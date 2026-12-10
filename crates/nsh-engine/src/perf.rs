@@ -79,6 +79,70 @@ pub fn first_frame() {
     }
 }
 
+/// The environment variable that turns on [`startup_mark`]'s lines
+/// (`NSH_STARTUP_TRACE=1`).
+pub const STARTUP_TRACE_ENV_VAR: &str = "NSH_STARTUP_TRACE";
+
+/// Whether [`STARTUP_TRACE_ENV_VAR`] is set: read once.
+pub fn startup_tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os(STARTUP_TRACE_ENV_VAR)
+            .is_some_and(|value| !matches!(value.to_str(), Some("" | "0" | "false")))
+    })
+}
+
+/// Writes the startup milestone `name` to standard error as
+/// `nsh-startup <name> <µs> <extra>`, `<µs>` the system's monotonic clock
+/// (`CLOCK_MONOTONIC`, the same in every process, so a benchmark that
+/// launches the app subtracts its own reading from before the launch).
+/// Written directly, not logged: the first milestones come before the
+/// logger is installed. Nothing unless [`startup_tracing`].
+pub fn startup_mark(name: &str, extra: std::fmt::Arguments<'_>) {
+    if !startup_tracing() {
+        return;
+    }
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "nsh-startup {name} {} {extra}",
+        monotonic_us()
+    );
+}
+
+/// [`startup_mark`] for the first `limit` calls with `counter` only (a
+/// milestone that repeats: commits, batches, frames).
+pub fn startup_mark_first(
+    counter: &std::sync::atomic::AtomicU32,
+    limit: u32,
+    name: &str,
+    extra: std::fmt::Arguments<'_>,
+) {
+    if !startup_tracing() {
+        return;
+    }
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < limit {
+        startup_mark(name, format_args!("n={n} {extra}"));
+    }
+}
+
+/// The monotonic clock in microseconds (`CLOCK_MONOTONIC`).
+pub fn monotonic_us() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid timespec to write to.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+    }
+    #[cfg(not(unix))]
+    0
+}
+
 /// Milliseconds since the process started: the system's uptime less the
 /// process's start (`/proc/self/stat`'s 22nd field, in 1/100 s ticks).
 fn since_process_start() -> Option<f64> {

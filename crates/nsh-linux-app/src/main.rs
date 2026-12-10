@@ -8,11 +8,16 @@
 //! then drops those parts' code, as if the runner were compiled without them.
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    nsh_engine::perf::startup_mark("main", format_args!(""));
     // Runs any app's JS: every part of `nsh/base` it may import.
     #[cfg(target_os = "linux")]
     nsh_platform_linux::set_ui_sets(vec![parts::registry()]);
+    #[cfg(target_os = "linux")]
+    nsh_engine::perf::startup_mark("ui_sets", format_args!(""));
     nsh_linux_app::main()
 }
+
 
 #[cfg(target_os = "linux")]
 mod parts {

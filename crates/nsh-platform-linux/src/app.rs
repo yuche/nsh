@@ -604,11 +604,13 @@ fn quit_application(app: &gtk::Application) {
 
 /// Runs `source` in a window until it is closed.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
+    nsh_engine::perf::startup_mark("run_app", format_args!(""));
     let dev_host = source.is_dev_server();
     options.notifications = true;
     prefer_gl_on_nvidia();
     fill_data_dirs();
     skip_idle_portal();
+    nsh_engine::perf::startup_mark("portal_checked", format_args!(""));
     // X11's WM_CLASS comes from the program name: the app's id, as the
     // `StartupWMClass` of the `.desktop` file `nsh package` writes (Wayland's
     // app id is the application id).
@@ -631,6 +633,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         // Told by the session manager before the session ends (`query-end`).
         .register_session(true)
         .build();
+    nsh_engine::perf::startup_mark("gtk_app_built", format_args!(""));
     STANDALONE.with(|s| *s.borrow_mut() = Some(app.downgrade()));
     // Signing out or shutting down closes no window: the app leaves when
     // the session manager asks, and stops when it ends the run; systemd
@@ -648,6 +651,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         }
     });
     app.connect_startup(|app| {
+        nsh_engine::perf::startup_mark("gtk_startup", format_args!(""));
         let app = app.downgrade();
         crate::session::on_terminate(move || {
             crate::session::leave();
@@ -673,6 +677,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             &options.schemes,
             &mime_types,
         );
+        nsh_engine::perf::startup_mark("links_registered", format_args!(""));
     }
     let args: Vec<String> = if single {
         // As `links::launch_args`: `args` panics on an argument that is not UTF-8.
@@ -754,6 +759,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     });
     let source = RefCell::new(Some(source));
     app.connect_activate(move |app| {
+        nsh_engine::perf::startup_mark("activate", format_args!(""));
         let Some(source) = source.borrow_mut().take() else {
             if let Some((_, view)) = &*shown.borrow() {
                 crate::window::reopen(&view.surface);
@@ -810,7 +816,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
                 release_prepared_renderer();
             }
         });
+        nsh_engine::perf::startup_mark("host_window_built", format_args!(""));
         let view = AppView::new_inner(options.clone(), true);
+        nsh_engine::perf::startup_mark("view_created", format_args!(""));
         // Before the launch attributes apply: the main window is the app's.
         view.surface.standalone.set(true);
         window.set_child(Some(&view.widget()));
@@ -837,6 +845,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         if !held && !present {
             crate::window::launch_hidden(&view.surface);
         }
+        nsh_engine::perf::startup_mark("launch_main_done", format_args!(""));
         match app_of {
             Ok(app) => view.load(app),
             #[cfg(feature = "dev")]
@@ -848,10 +857,13 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         // The engine builds the first frame on its thread now: finish
         // installing GTK style sheets, environment watchers, and the GPU
         // renderer in parallel with the engine's first commit.
+        nsh_engine::perf::startup_mark("engine_started", format_args!(""));
         crate::system::finish_watch_environment(&view.surface);
+        nsh_engine::perf::startup_mark("environment_watched", format_args!(""));
         if !held {
             prepare_renderer();
         }
+        nsh_engine::perf::startup_mark("renderer_prepared", format_args!(""));
         install_shortcuts(app, &window, &view.surface);
         *shown.borrow_mut() = Some((window.clone(), view.clone()));
         let surface = view.surface.clone();
@@ -860,9 +872,11 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         if present {
             crate::window::activate_main(&surface);
         }
+        nsh_engine::perf::startup_mark("activate_end", format_args!(""));
     });
     // GTK must not parse the host's own arguments: only the URL the app
     // was opened with goes to it (`open`).
+    nsh_engine::perf::startup_mark("app_run", format_args!(""));
     let code = app.run_with_args(&args);
     // The new process waits for this one to exit.
     // An update waiting for the app to quit replaces it now, before a

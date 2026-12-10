@@ -597,9 +597,11 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     // every field in this window.
     view.set_can_focus(true);
     let options = &open.options;
+    nsh_engine::perf::startup_mark("window_open", format_args!("id={id}"));
     let window = gtk::Window::new();
     window.add_css_class("nsh-window");
     crate::surface::reveal_on_frames(window.upcast_ref());
+    crate::fps::trace_startup_frames(window.upcast_ref());
     let main = main_window(surface);
     if let Some(app) = main.as_ref().and_then(|w| w.application()) {
         window.set_application(Some(&app));
@@ -1015,6 +1017,7 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
     }) else {
         return;
     };
+    nsh_engine::perf::startup_mark("window_show", format_args!("id={id} activates={activates}"));
     if activates {
         activate(surface, &window);
     } else {

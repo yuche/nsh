@@ -9,6 +9,20 @@
 //! (`nsh.json` `"root"`) calls [`run_rust`] with its root instead, built
 //! without the feature `js`: the runner then links no QuickJS.
 
+/// The first startup milestone ([`nsh_engine::perf::startup_mark`]): an
+/// initializer of the executable, which runs once the dynamic linker has
+/// loaded, relocated and initialized every library. Here rather than in the
+/// runner's `main.rs` so that an app's own runner (`nsh package`) has it too.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PRE_MAIN: extern "C" fn() = {
+    extern "C" fn pre_main() {
+        nsh_engine::perf::startup_mark("pre_main", format_args!(""));
+    }
+    pre_main
+};
+
 /// Runs the release runner (until its window closes).
 #[cfg(all(target_os = "linux", feature = "js"))]
 pub fn main() -> std::process::ExitCode {
@@ -17,6 +31,7 @@ pub fn main() -> std::process::ExitCode {
     let Some((dir, mut options)) = setup() else {
         return std::process::ExitCode::FAILURE;
     };
+    nsh_engine::perf::startup_mark("setup", format_args!(""));
     // SAFETY: the bytecode is a resource of this app's own package.
     let bundle = match unsafe { Bundle::read_trusted(&dir.join("bundle.nshc")) } {
         Ok(bundle) => bundle,
@@ -27,6 +42,7 @@ pub fn main() -> std::process::ExitCode {
     };
     let support_dir = nsh_engine::support_dir();
     let launch = nsh_engine::updates::launch(bundle, &dir, support_dir.as_deref());
+    nsh_engine::perf::startup_mark("bundle_read", format_args!(""));
     options.asset_base = Some(AssetBase::Directory(launch.assets));
     run(AppSource::Bundle(launch.bundle), options)
 }

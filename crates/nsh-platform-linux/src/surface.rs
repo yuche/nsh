@@ -1118,6 +1118,13 @@ impl Surface {
     }
 
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
+        static BATCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        nsh_engine::perf::startup_mark_first(
+            &BATCHES,
+            12,
+            "batch",
+            format_args!("items={}", batch.items.len()),
+        );
         let now = self.now();
         let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
         let has_anim_ops = batch

@@ -586,6 +586,50 @@ pub(crate) fn install(widget: &gtk::Widget, fps: &Rc<Fps>) {
     widget.connect_realize(hook);
 }
 
+/// Startup milestones of an app window ([`nsh_engine::perf::startup_mark`]):
+/// its realize and map, and its first frames' paints, each with the
+/// presentation time the compositor reported for it (`presented`, the
+/// monotonic clock in µs, 0 when unknown).
+pub(crate) fn trace_startup_frames(window: &gtk::Widget) {
+    if !nsh_engine::perf::startup_tracing() {
+        return;
+    }
+    window.connect_map(|_| nsh_engine::perf::startup_mark("window_map", format_args!("")));
+    window.connect_realize(|window| {
+        nsh_engine::perf::startup_mark("window_realize", format_args!(""));
+        let Some(clock) = window.frame_clock() else {
+            return;
+        };
+        let painted = Rc::new(Cell::new(false));
+        clock.connect_paint({
+            let painted = painted.clone();
+            move |_| painted.set(true)
+        });
+        let frames = Rc::new(Cell::new(0u32));
+        clock.connect_after_paint(move |clock| {
+            if !painted.replace(false) || frames.get() >= 12 {
+                return;
+            }
+            frames.set(frames.get() + 1);
+            let counter = clock.frame_counter();
+            nsh_engine::perf::startup_mark("paint", format_args!("frame={counter}"));
+            let clock = clock.clone();
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if let Some(timings) = clock.timings(counter) {
+                    nsh_engine::perf::startup_mark(
+                        "presented",
+                        format_args!(
+                            "frame={counter} at={} complete={}",
+                            timings.presentation_time(),
+                            timings.is_complete()
+                        ),
+                    );
+                }
+            });
+        });
+    });
+}
+
 /// Logs the process's first presented frame ([`nsh_engine::perf::first_frame`]):
 /// the first after-paint whose paint phase ran (a surface was drawn).
 pub(crate) fn log_first_frame(clock: &gdk::FrameClock) {

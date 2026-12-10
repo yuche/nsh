@@ -2454,15 +2454,18 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     resources: LaunchResources,
 ) {
     let (tx, rx) = messages;
+    perf::startup_mark("engine_thread", format_args!(""));
     raise_thread_priority();
     config.context = app_context(&config);
     // The thread's time is the engine's from its first line of JS on.
     let _clock = config.clock.enter();
     let _context = config.context.enter();
     let Some(mut driver) = with_autorelease_pool(|| {
+        let text_engine = make_text_engine();
+        perf::startup_mark("text_engine", format_args!(""));
         Driver::start(
             config,
-            make_text_engine(),
+            text_engine,
             Rc::new(sink),
             tx,
             &rx,
@@ -3274,7 +3277,16 @@ impl<M: TextEngine + 'static> Driver<M> {
         if script.is_some() {
             state.core.mount_opened_windows();
         }
+        perf::startup_mark("fonts_loaded", format_args!(""));
         let batch = state.commit(script);
+        perf::startup_mark(
+            "first_commit",
+            format_args!(
+                "items={} nodes={}",
+                batch.as_ref().map_or(0, |b| b.items.len()),
+                state.core.node_count()
+            ),
+        );
         if state.submit_mount(&**sink, batch) && state.trace {
             log::info!(
                 target: "nsh::perf",
@@ -3282,6 +3294,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros()
             );
         }
+        perf::startup_mark("first_submit", format_args!(""));
         state.run_on_main_thread(&**sink);
         if let Some(trial) = trial {
             start_trial(trial);
@@ -3658,6 +3671,19 @@ impl<M: TextEngine + 'static> Driver<M> {
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
         let batch = state.commit(script);
+        if let Some(batch) = batch.as_ref() {
+            static COMMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            perf::startup_mark_first(
+                &COMMITS,
+                12,
+                "commit",
+                format_args!(
+                    "items={} nodes={}",
+                    batch.items.len(),
+                    state.core.node_count()
+                ),
+            );
+        }
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)

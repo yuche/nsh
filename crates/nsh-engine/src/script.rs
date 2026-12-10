@@ -109,6 +109,7 @@ mod imp {
                 posts,
                 base_url: bundle.base_url.as_deref().map(str::to_owned),
             };
+            crate::perf::startup_mark("js_host_start", format_args!(""));
             let mut host = match Host::with_options(options) {
                 Ok(host) => host,
                 Err(err) => {
@@ -198,6 +199,7 @@ mod imp {
             for chunk in bundle.chunks.iter() {
                 script.chunk(Ok(chunk.clone()));
             }
+            crate::perf::startup_mark("js_host_ready", format_args!(""));
             let start = Instant::now();
             let loaded: Result<(), JsError> = match &bundle.code {
                 BundleCode::Bytecode(bytes) => script.host.eval_bytecode(bytes),
@@ -207,6 +209,7 @@ mod imp {
                 script.report(&*sink, AppErrorKind::Load, "bundle failed", &err.message);
             }
             let eval_us = start.elapsed().as_micros();
+            crate::perf::startup_mark("bundle_eval", format_args!("eval_us={eval_us}"));
             Some((script, eval_us))
         }
 
