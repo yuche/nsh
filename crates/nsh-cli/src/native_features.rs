@@ -222,10 +222,23 @@ pub(crate) fn choose(
     out
 }
 
+/// Features [`choose`] decides from what the app makes rather than from
+/// gates, and the gates a runner linked for the app keeps with them: the
+/// Linux release runner reaches WebKitGTK only through `nsh_part_webview`.
+const GATED_BY_USE: &[(&str, &[&str])] = &[("webview", &["nsh_part_webview"])];
+
 /// The features that are parts of `nsh/base` of their own: a Windows
 /// or macOS runner linked for an app ([`crate::runner_link`]) has a part when
 /// [`choose`] keeps its feature.
-const PART_FEATURES: &[&str] = &["editor", "rich-editor", "plot", "term", "emoji-picker"];
+const PART_FEATURES: &[&str] = &[
+    "editor",
+    "rich-editor",
+    "plot",
+    "term",
+    "emoji-picker",
+    // Not a part of `nsh/base`, but gated the same way in the Linux runner.
+    "webview",
+];
 
 /// The gates of the parts of `nsh/base` a runner linked for the app keeps:
 /// those its bundle links ([`linked_gates`]), and those of the part
@@ -242,6 +255,7 @@ pub(crate) fn part_gates(
         }
         let need = BY_GATE
             .iter()
+            .chain(GATED_BY_USE)
             .find(|(feature, _)| *feature == choice.feature)
             .map_or(&[][..], |(_, need)| *need);
         for gate in need {
@@ -338,6 +352,36 @@ mod tests {
         let text = bundle("import { TextView } from 'nsh/base'; TextView;");
         let gates = part_gates(Some(&text), &[], RustCodeUse::default());
         assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
+    }
+
+    #[test]
+    fn a_linked_runner_keeps_web_views_only_for_an_app_that_makes_one() {
+        let webview = |gates: &[String]| gates.iter().any(|g| g == "nsh_part_webview");
+        let button = bundle("import { Button } from 'nsh/base'; Button;");
+        assert!(!webview(&part_gates(
+            Some(&button),
+            &[],
+            RustCodeUse::default()
+        )));
+        assert!(webview(&part_gates(Some(&button), &[], web_view())));
+        assert!(webview(&part_gates(
+            Some(&button),
+            &["webview".into()],
+            RustCodeUse::default()
+        )));
+        let page = bundle("element('webview', {});");
+        assert!(webview(&part_gates(
+            Some(&page),
+            &[],
+            RustCodeUse::default()
+        )));
+        // Code it cannot read keeps them.
+        let computed = bundle("const m = 'nsh/' + x; import(m);");
+        assert!(webview(&part_gates(
+            Some(&computed),
+            &[],
+            RustCodeUse::default()
+        )));
     }
 
     #[test]

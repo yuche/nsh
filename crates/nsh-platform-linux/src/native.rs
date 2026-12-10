@@ -57,6 +57,72 @@ mod web_evaluation;
 #[cfg(feature = "webview")]
 mod web_scheme;
 
+/// The web view part: what makes pages (WebKitGTK), reached only through
+/// [`enable_web_views`]. A runner that never calls it (the release runner
+/// linked for an app that makes no `WebView`, whose gate then points
+/// elsewhere) has no path to WebKitGTK's code, so its link drops that code
+/// and the libraries with it (`--as-needed`): ~65 libraries (WebKitGTK,
+/// JavaScriptCore, libsoup, GStreamer, ICU, ...) the dynamic linker would
+/// load and bind before `main`.
+#[cfg(feature = "webview")]
+pub(crate) struct WebPart {
+    /// Makes a web view's page with its first props.
+    make: fn(&Rc<Surface>, &NshView, &nsh_core::WebProps) -> Box<dyn Page>,
+    /// Whether a widget is a page.
+    is_page: fn(&gtk::Widget) -> bool,
+}
+
+/// A web view's page ([`WebPart::make`]).
+#[cfg(feature = "webview")]
+pub(crate) trait Page {
+    /// Applies props.
+    fn set(&mut self, view: &NshView, props: &nsh_core::WebProps);
+    /// What answers the page's requests and commands, to use outside the
+    /// hosts' borrow (WebKit may call back at once).
+    fn handle(&self) -> Box<dyn PageHandle>;
+}
+
+/// [`Page::handle`].
+#[cfg(feature = "webview")]
+pub(crate) trait PageHandle {
+    /// `WebViewRequest`.
+    fn request(&self, request: &nsh_core::webview::WebViewRequest);
+    /// `Evaluate` or `CancelEvaluate`; false when the page has no
+    /// evaluations to run them.
+    fn evaluate(&self, command: &Command) -> bool;
+    /// Any other web view command.
+    fn command(&self, command: &Command);
+}
+
+#[cfg(feature = "webview")]
+static WEB_PART: std::sync::OnceLock<&'static WebPart> = std::sync::OnceLock::new();
+
+/// Makes web views with WebKitGTK from now on ([`crate::run_app`] does it;
+/// [`crate::run_app_linked`] leaves it to the runner's gate). Without it a
+/// web view shows a placeholder.
+#[cfg(feature = "webview")]
+pub fn enable_web_views() {
+    let _ = WEB_PART.set(&web::PART);
+}
+
+/// The web view part, once [`enable_web_views`] ran.
+#[cfg(feature = "webview")]
+fn web_part() -> Option<&'static WebPart> {
+    WEB_PART.get().copied()
+}
+
+/// Whether web views are made with WebKitGTK ([`enable_web_views`]).
+pub(crate) fn web_views() -> bool {
+    #[cfg(feature = "webview")]
+    {
+        web_part().is_some()
+    }
+    #[cfg(not(feature = "webview"))]
+    {
+        false
+    }
+}
+
 /// A native component made by a registered factory.
 ///
 /// ```no_run
@@ -255,7 +321,7 @@ impl NativeState {
     pub(crate) fn set_app_id(&self, _app_id: &str) {}
 
     /// Whether any web view is mounted (input then keeps pointer events
-    /// from the parts of pages nsh clips off).
+    /// from the parts of pages nsh clips off): never without WebKitGTK.
     #[cfg(feature = "webview")]
     pub(crate) fn has_pages(&self) -> bool {
         self.hosts
@@ -282,10 +348,9 @@ enum Host {
     Video(VideoHost),
     /// A web view; `None` until its first props make it.
     #[cfg(feature = "webview")]
-    Web(Option<web::WebHost>),
-    /// A web view's placeholder (kept by the view).
-    #[cfg(not(feature = "webview"))]
-    Web,
+    Web(Option<Box<dyn Page>>),
+    /// A web view's placeholder, without WebKitGTK (kept by the view).
+    Placeholder,
     /// A registered component; `None` until named, or when unknown.
     Component(Option<Box<dyn NativeComponent>>),
 }
@@ -295,14 +360,13 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     let host = match view.kind() {
         ViewKind::Video => Host::Video(VideoHost::new(surface, view)),
         #[cfg(feature = "webview")]
-        ViewKind::WebView => Host::Web(None),
-        #[cfg(not(feature = "webview"))]
+        ViewKind::WebView if web_part().is_some() => Host::Web(None),
         ViewKind::WebView => {
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 log::warn!(
                     target: "js",
-                    "WebView is not available: nsh is built without WebKitGTK (feature `webview` of nsh-platform-linux); it shows a placeholder"
+                    "WebView is not available: this runner has no WebKitGTK (built without the feature `webview` of nsh-platform-linux, or linked for an app whose bundle makes no `WebView`); it shows a placeholder"
                 );
             }
             // Gray reads on light and dark apps alike.
@@ -319,7 +383,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             label.set_valign(gtk::Align::Center);
             label.set_can_target(false);
             fill(view, label.upcast_ref());
-            Host::Web
+            Host::Placeholder
         }
         _ => Host::Component(None),
     };
@@ -344,8 +408,8 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
             surface.native.hosts.borrow().get(&view.id()),
             Some(Host::Web(None))
         );
-        if unmade {
-            let web = web::WebHost::new(surface, view, p);
+        if unmade && let Some(part) = web_part() {
+            let web = (part.make)(surface, view, p);
             if let Some(Host::Web(slot)) = surface.native.hosts.borrow_mut().get_mut(&view.id()) {
                 *slot = Some(web);
             }
@@ -360,8 +424,7 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         #[cfg(feature = "webview")]
         (Some(Host::Web(Some(web))), NativeProps::WebView(p)) => web.set(view, p),
         // Nothing to configure on the placeholder.
-        #[cfg(not(feature = "webview"))]
-        (Some(Host::Web), NativeProps::WebView(_)) => {}
+        (Some(Host::Placeholder), NativeProps::WebView(_)) => {}
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -418,12 +481,9 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         #[cfg(feature = "webview")]
         Command::WebViewRequest(request) => {
             // Outside the hosts' borrow: WebKit may call back at once.
-            let target = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => Some(web.request_target()),
-                _ => None,
-            };
+            let target = page_handle(surface, view);
             match target {
-                Some((web, shared)) => web::web_request(&web, &shared, request),
+                Some(page) => page.request(request),
                 None => surface.event(
                     view.id(),
                     EventKind::WebViewReply,
@@ -437,19 +497,11 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         #[cfg(feature = "webview")]
         Command::Evaluate { .. } | Command::CancelEvaluate { .. } => {
             // Outside the hosts' borrow: a reply may come at once.
-            let found = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => web.evaluations(),
-                _ => None,
-            };
-            match (found, command) {
-                (Some((evaluations, scripts)), Command::Evaluate { request, script }) => {
-                    evaluations.start(*request, script, scripts)
-                }
-                (Some((evaluations, _)), Command::CancelEvaluate { request }) => {
-                    evaluations.cancel(*request)
-                }
+            let ran = page_handle(surface, view).is_some_and(|page| page.evaluate(command));
+            match command {
+                _ if ran => {}
                 // No page (the placeholder): the request is aborted.
-                (None, Command::Evaluate { request, .. }) => surface.event(
+                Command::Evaluate { request, .. } => surface.event(
                     view.id(),
                     EventKind::WebEvaluation,
                     EventPayload::Map(vec![
@@ -473,12 +525,8 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         #[cfg(feature = "webview")]
         _ => {
             // Outside the hosts' borrow: WebKit may call back at once.
-            let web = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => Some(web.web()),
-                _ => None,
-            };
-            if let Some(web) = web {
-                web::command(&web, command);
+            if let Some(page) = page_handle(surface, view) {
+                page.command(command);
             }
         }
         // Web view commands: the placeholder has no page.
@@ -487,12 +535,22 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
     }
 }
 
+/// What answers view `view`'s page, taken out of the hosts' borrow.
+#[cfg(feature = "webview")]
+fn page_handle(surface: &Surface, view: &NshView) -> Option<Box<dyn PageHandle>> {
+    match surface.native.hosts.borrow().get(&view.id()) {
+        Some(Host::Web(Some(page))) => Some(page.handle()),
+        _ => None,
+    }
+}
+
 /// The web view `widget` is, or is inside (up to its node's view).
 #[cfg(feature = "webview")]
 pub(crate) fn page_of(widget: &gtk::Widget) -> Option<gtk::Widget> {
+    let part = web_part()?;
     let mut current = Some(widget.clone());
     while let Some(w) = current {
-        if w.is::<webkit6::WebView>() {
+        if (part.is_page)(&w) {
             return Some(w);
         }
         if w.is::<NshView>() {

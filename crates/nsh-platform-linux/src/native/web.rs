@@ -264,7 +264,7 @@ impl WebHost {
     /// Makes the page with its first props: `incognito` gives it an
     /// ephemeral network session of its own, and it serves the app's URL
     /// schemes.
-    pub(super) fn new(surface: &Rc<Surface>, view: &NshView, p: &WebProps) -> Self {
+    fn new(surface: &Rc<Surface>, view: &NshView, p: &WebProps) -> Self {
         let incognito = p.incognito;
         // Internal download events must outlive this view, so capture the
         // engine's handle now, while the app that mounts the view runs.
@@ -392,25 +392,14 @@ impl WebHost {
         }
     }
 
-    /// The page (to call outside the hosts' borrow).
-    pub(super) fn web(&self) -> WebView {
-        self.web.clone()
-    }
-
-    /// The page and what its requests share: a request is answered with
-    /// these, outside the hosts' borrow (WebKit may call back at once).
-    pub(super) fn request_target(&self) -> (WebView, Rc<Shared>) {
-        (self.web.clone(), self.shared.clone())
-    }
-
     /// The page's `evaluate` requests and whether it runs scripts (to call
     /// outside the hosts' borrow).
-    pub(super) fn evaluations(&self) -> Option<(Rc<super::web_evaluation::Evaluations>, bool)> {
+    fn evaluations(&self) -> Option<(Rc<super::web_evaluation::Evaluations>, bool)> {
         let scripts = self.props.as_ref().is_none_or(|p| p.javascript_enabled);
         Some((self.shared.evaluations.get()?.clone(), scripts))
     }
 
-    pub(super) fn set(&mut self, view: &NshView, p: &WebProps) {
+    fn set(&mut self, view: &NshView, p: &WebProps) {
         let web = &self.web;
         self.shared.defer_downloads.set(p.defer_downloads);
         // Before the source loads: it applies to that navigation.
@@ -502,6 +491,56 @@ fn load(web: &WebView, source: &WebSource) {
     }
 }
 
+/// The web view part ([`super::enable_web_views`]): the only path from the
+/// rest of the platform to WebKitGTK.
+pub(super) static PART: super::WebPart = super::WebPart {
+    make: |surface, view, p| Box::new(WebHost::new(surface, view, p)),
+    is_page: |widget| widget.is::<WebView>(),
+};
+
+impl super::Page for WebHost {
+    fn set(&mut self, view: &NshView, props: &WebProps) {
+        WebHost::set(self, view, props);
+    }
+
+    fn handle(&self) -> Box<dyn super::PageHandle> {
+        Box::new(Handle {
+            web: self.web.clone(),
+            shared: self.shared.clone(),
+            evaluations: self.evaluations(),
+        })
+    }
+}
+
+/// [`super::PageHandle`]: the page and what its requests share.
+struct Handle {
+    web: WebView,
+    shared: Rc<Shared>,
+    evaluations: Option<(Rc<super::web_evaluation::Evaluations>, bool)>,
+}
+
+impl super::PageHandle for Handle {
+    fn request(&self, request: &WebViewRequest) {
+        web_request(&self.web, &self.shared, request);
+    }
+
+    fn evaluate(&self, command: &Command) -> bool {
+        let Some((evaluations, scripts)) = &self.evaluations else {
+            return false;
+        };
+        match command {
+            Command::Evaluate { request, script } => evaluations.start(*request, script, *scripts),
+            Command::CancelEvaluate { request } => evaluations.cancel(*request),
+            _ => {}
+        }
+        true
+    }
+
+    fn command(&self, command: &Command) {
+        command_page(&self.web, command);
+    }
+}
+
 impl Drop for WebHost {
     fn drop(&mut self) {
         if let Some(evaluations) = self.shared.evaluations.get() {
@@ -536,7 +575,7 @@ impl Drop for WebHost {
 
 /// `reload()`, `goBack()`, `goForward()`, `stopLoading()`,
 /// `injectJavaScript()`, `postMessage()` and `load()`.
-pub(super) fn command(web: &WebView, command: &Command) {
+fn command_page(web: &WebView, command: &Command) {
     let script = match command {
         Command::InjectJavaScript(js) => Some(js.clone()),
         Command::PostMessage(data) => Some(post_message(data)),
@@ -745,7 +784,7 @@ fn load_failed(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
 /// Answers a [`Command::WebViewRequest`] for `web`, whose handlers share
 /// `shared`: the id comes back in the reply
 /// ([`EventKind::WebViewReply`]) on the node the request arrived at.
-pub(super) fn web_request(web: &WebView, shared: &Rc<Shared>, request: &WebViewRequest) {
+fn web_request(web: &WebView, shared: &Rc<Shared>, request: &WebViewRequest) {
     let id = request.id;
     match &request.operation {
         WebViewOperation::StartDownload {

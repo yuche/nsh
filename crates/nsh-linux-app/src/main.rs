@@ -15,9 +15,10 @@ fn main() -> std::process::ExitCode {
     nsh_platform_linux::set_ui_sets(vec![parts::registry()]);
     #[cfg(target_os = "linux")]
     nsh_engine::perf::startup_mark("ui_sets", format_args!(""));
-    nsh_linux_app::main()
+    #[cfg(target_os = "linux")]
+    parts::web_views();
+    nsh_linux_app::main_linked()
 }
-
 
 #[cfg(target_os = "linux")]
 mod parts {
@@ -26,6 +27,30 @@ mod parts {
     /// The gate of a part the link leaves out.
     #[unsafe(no_mangle)]
     fn nsh_part_none(_: &mut Registry) {}
+
+    #[cfg(feature = "webview")]
+    unsafe extern "Rust" {
+        fn nsh_part_webview(registry: &mut Registry);
+    }
+
+    /// Web views (WebKitGTK), which its gate resolves to when the link has
+    /// them: not a part of `nsh/base`, but left out the same way, with the
+    /// system libraries only it needs.
+    #[cfg(feature = "webview")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_webview(_: &mut Registry) {
+        nsh_platform_linux::enable_web_views();
+    }
+
+    /// Makes web views with WebKitGTK when the link has them.
+    pub(crate) fn web_views() {
+        // SAFETY: the linker resolves the gate to `nsh_have_webview` or to
+        // `nsh_part_none`, both of this type.
+        #[cfg(feature = "webview")]
+        unsafe {
+            nsh_part_webview(&mut Registry::default())
+        };
+    }
 
     macro_rules! gates {
         ($($(#[$cfg:meta])* $name:ident => $gate:ident / $have:ident,)*) => {

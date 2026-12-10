@@ -685,14 +685,16 @@ fn nshm_metadata(kit: &Path) -> anyhow::Result<()> {
 }
 
 /// The Linux release runner, into `runtime`, with every part of
-/// `nsh/base` (without WebKitGTK, web views are placeholders). On x86_64 it
+/// `nsh/base` and web views (without WebKitGTK, web views are
+/// placeholders), each behind its gate. On x86_64 it
 /// is linked from the one object of a fat LTO build and comes with its link
 /// kit `nsh-linux-app.link/` (objects and static libraries without rustc's
 /// metadata, glibc's start files, `link.rsp`) and the linker in the kit's
 /// `linker/` (the toolchain's `rust-lld` and its LLVM library, the
 /// `linux-linker` component): `nsh package` links it again with only the
-/// parts an app imports (#1644). On arm64 it is built as before, without a
-/// kit.
+/// parts an app imports (#1644), and without WebKitGTK and the libraries
+/// it loads for an app that makes no `WebView`. On arm64 it is built as
+/// before, without a kit.
 fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> anyhow::Result<()> {
     let package = "nsh-linux-app";
     let what = "the release runner for Linux";

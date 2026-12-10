@@ -26,6 +26,25 @@ static PRE_MAIN: extern "C" fn() = {
 /// Runs the release runner (until its window closes).
 #[cfg(all(target_os = "linux", feature = "js"))]
 pub fn main() -> std::process::ExitCode {
+    run_bundle(nsh_platform_linux::run_app)
+}
+
+/// [`main`] for the prebuilt release runner (`src/main.rs`), whose web views
+/// come only through its gate (`nsh_part_webview`): linked again for an app
+/// whose bundle makes no `WebView`, it has no WebKitGTK to load.
+#[cfg(all(target_os = "linux", feature = "js"))]
+#[doc(hidden)]
+pub fn main_linked() -> std::process::ExitCode {
+    run_bundle(nsh_platform_linux::run_app_linked)
+}
+
+#[cfg(all(target_os = "linux", feature = "js"))]
+fn run_bundle(
+    run_app: fn(
+        nsh_platform_linux::AppSource,
+        nsh_platform_linux::AppOptions,
+    ) -> nsh_platform_linux::gtk4::glib::ExitCode,
+) -> std::process::ExitCode {
     use nsh_platform_linux::{AppSource, AssetBase, Bundle};
 
     let Some((dir, mut options)) = setup() else {
@@ -44,7 +63,7 @@ pub fn main() -> std::process::ExitCode {
     let launch = nsh_engine::updates::launch(bundle, &dir, support_dir.as_deref());
     nsh_engine::perf::startup_mark("bundle_read", format_args!(""));
     options.asset_base = Some(AssetBase::Directory(launch.assets));
-    run(AppSource::Bundle(launch.bundle), options)
+    exit_code(run_app(AppSource::Bundle(launch.bundle), options))
 }
 
 /// Runs the Rust app whose root is `root` (until its window closes), with
@@ -168,9 +187,12 @@ fn run(
     source: nsh_platform_linux::AppSource,
     options: nsh_platform_linux::AppOptions,
 ) -> std::process::ExitCode {
-    if nsh_platform_linux::run_app(source, options)
-        == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS
-    {
+    exit_code(nsh_platform_linux::run_app(source, options))
+}
+
+#[cfg(target_os = "linux")]
+fn exit_code(code: nsh_platform_linux::gtk4::glib::ExitCode) -> std::process::ExitCode {
+    if code == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
@@ -182,6 +204,13 @@ fn run(
 pub fn main() -> std::process::ExitCode {
     eprintln!("this runner was built without the feature `js`: it runs Rust apps (run_rust)");
     std::process::ExitCode::FAILURE
+}
+
+/// [`main`]: nothing to gate without the feature `js` or off Linux.
+#[cfg(not(all(target_os = "linux", feature = "js")))]
+#[doc(hidden)]
+pub fn main_linked() -> std::process::ExitCode {
+    main()
 }
 
 /// Not on Linux: says so and exits.

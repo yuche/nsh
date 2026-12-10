@@ -27,6 +27,8 @@ const PARTS: &[(&str, Option<&str>)] = &[
     ("resizable", None),
     ("plot", Some("PLOT")),
     ("term", Some("TERM")),
+    // Not a part of `nsh/base`: web views, with WebKitGTK (`src/main.rs`).
+    ("webview", Some("WEBVIEW")),
 ];
 
 fn main() {

@@ -525,10 +525,11 @@ fn initial_environment() -> Environment {
         file_requests: true,
         notifications: true,
         audio: true,
-        // WebKitGTK, in builds with it.
-        web_views: cfg!(feature = "webview"),
-        webview_requests: cfg!(feature = "webview"),
-        web_evaluate: cfg!(feature = "webview"),
+        // WebKitGTK, in builds with it, once enabled (`run_app`, or the
+        // release runner's gate).
+        web_views: crate::native::web_views(),
+        webview_requests: crate::native::web_views(),
+        web_evaluate: crate::native::web_views(),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
         ..Environment::default()
@@ -602,8 +603,19 @@ fn quit_application(app: &gtk::Application) {
     app.quit();
 }
 
-/// Runs `source` in a window until it is closed.
-pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
+/// Runs `source` in a window until it is closed, with web views
+/// (WebKitGTK) in builds with the feature `webview`.
+pub fn run_app(source: AppSource, options: AppOptions) -> glib::ExitCode {
+    #[cfg(feature = "webview")]
+    crate::native::enable_web_views();
+    run_app_linked(source, options)
+}
+
+/// [`run_app`], with web views only if the runner enabled them
+/// ([`crate::enable_web_views`]) through the gate its link resolves
+/// (`nsh_part_webview`): the release runner, which `nsh package` links again
+/// without WebKitGTK for an app whose bundle makes no `WebView`.
+pub fn run_app_linked(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     nsh_engine::perf::startup_mark("run_app", format_args!(""));
     let dev_host = source.is_dev_server();
     options.notifications = true;
