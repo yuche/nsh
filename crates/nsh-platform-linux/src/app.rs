@@ -992,12 +992,13 @@ fn prefer_gl_on_nvidia() {
 /// make it: Mesa installs a dozen (radeon, intel, intel_hasvk, nouveau, lvp,
 /// virtio, freedreno, panfrost, asahi, ...), each a large library bound and
 /// relocated at load, lvp with all of LLVM, and each parses its driconf
-/// XML. On a Ryzen with a Radeon RX 9070 and Mesa 26.1 that is ~25 ms of the
-/// ~40 ms the instance takes, all of it before the first frame. The GPUs are
-/// the DRM render nodes' PCI vendors (`/sys/class/drm/renderD*/device/vendor`);
-/// a vendor without a known driver name, or no render node, leaves the
-/// loader to load them all as before. Missing the right driver costs no
-/// window: GSK then falls back to GL.
+/// XML. On a Ryzen with a Radeon RX 9070 and Mesa 26.1 the drivers it does
+/// not use cost ~16 ms of a warm start and ~65 ms of a cold one, all of it
+/// before the first frame. The GPUs are the DRM render nodes' PCI vendors
+/// (`/sys/class/drm/renderD*/device/vendor`); a vendor without a known
+/// driver name, or no render node, leaves the loader to load them all as
+/// before. Missing the right driver costs no window: GSK then falls back
+/// to GL.
 fn select_vulkan_drivers() {
     const CHOSEN_BY_ENVIRONMENT: &[&str] = &[
         "VK_LOADER_DRIVERS_SELECT",
@@ -1033,8 +1034,8 @@ fn vulkan_driver_globs(drm: &std::path::Path) -> Option<String> {
         }
         let vendor = std::fs::read_to_string(entry.path().join("device/vendor")).ok()?;
         let names: &[&str] = match vendor.trim() {
-            // AMD: RADV.
-            "0x1002" => &["*radeon*"],
+            // AMD: RADV, or AMDVLK.
+            "0x1002" => &["*radeon*", "*amd*"],
             // Intel: ANV, and hasvk for the generations before Gen9.
             "0x8086" => &["*intel*"],
             // NVIDIA: its own driver, or Mesa's NVK.
