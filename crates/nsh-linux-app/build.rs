@@ -36,6 +36,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }
+    // The runner's 45,000 relative relocations (pointers in its constant
+    // data) as a packed bitmap (DT_RELR, glibc 2.36 and later) instead of a
+    // 1.1 MB table the dynamic linker reads at every start. The link kit
+    // keeps the flag for `nsh package`'s link (script/link-kit.js).
+    println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
     for (part, feature) in PARTS {
         if feature.is_some_and(|f| std::env::var_os(format!("CARGO_FEATURE_{f}")).is_none()) {
             continue;
