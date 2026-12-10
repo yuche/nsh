@@ -608,6 +608,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     let dev_host = source.is_dev_server();
     options.notifications = true;
     prefer_gl_on_nvidia();
+    select_vulkan_drivers();
     fill_data_dirs();
     skip_idle_portal();
     nsh_engine::perf::startup_mark("portal_checked", format_args!(""));
@@ -972,6 +973,75 @@ fn prefer_gl_on_nvidia() {
     // only one reading the environment (the engine and the dev client start
     // with the window).
     unsafe { std::env::set_var("GSK_RENDERER", "ngl") };
+}
+
+/// Has the Vulkan loader load only the drivers of this machine's GPUs, unless
+/// the environment chooses drivers or a renderer that is not Vulkan.
+///
+/// GSK's Vulkan renderer (GTK's default since 4.16) makes the display's
+/// Vulkan instance on the main thread before the first window draws
+/// ([`prepare_renderer`]), and the loader loads every installed driver to
+/// make it: Mesa installs a dozen (radeon, intel, intel_hasvk, nouveau, lvp,
+/// virtio, freedreno, panfrost, asahi, ...), each a large library bound and
+/// relocated at load, lvp with all of LLVM, and each parses its driconf
+/// XML. On a Ryzen with a Radeon RX 9070 and Mesa 26.1 that is ~25 ms of the
+/// ~40 ms the instance takes, all of it before the first frame. The GPUs are
+/// the DRM render nodes' PCI vendors (`/sys/class/drm/renderD*/device/vendor`);
+/// a vendor without a known driver name, or no render node, leaves the
+/// loader to load them all as before. Missing the right driver costs no
+/// window: GSK then falls back to GL.
+fn select_vulkan_drivers() {
+    const CHOSEN_BY_ENVIRONMENT: &[&str] = &[
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+    ];
+    if CHOSEN_BY_ENVIRONMENT
+        .iter()
+        .any(|var| std::env::var_os(var).is_some())
+        || std::env::var("GSK_RENDERER").is_ok_and(|r| !r.is_empty() && r != "vulkan")
+    {
+        return;
+    }
+    let Some(globs) = vulkan_driver_globs(std::path::Path::new("/sys/class/drm")) else {
+        return;
+    };
+    // SAFETY: called before GTK starts, while this thread is the process'
+    // only one reading the environment (as `prefer_gl_on_nvidia`).
+    unsafe { std::env::set_var("VK_LOADER_DRIVERS_SELECT", globs) };
+}
+
+/// The loader's driver globs (`VK_LOADER_DRIVERS_SELECT`, matched against the
+/// drivers' manifest file names) for the GPUs of the render nodes under
+/// `drm`; `None` when a GPU's vendor has no known driver or there is no
+/// render node.
+fn vulkan_driver_globs(drm: &std::path::Path) -> Option<String> {
+    let mut globs: Vec<&str> = Vec::new();
+    for entry in std::fs::read_dir(drm).ok()?.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("renderD") {
+            continue;
+        }
+        let vendor = std::fs::read_to_string(entry.path().join("device/vendor")).ok()?;
+        let names: &[&str] = match vendor.trim() {
+            // AMD: RADV.
+            "0x1002" => &["*radeon*"],
+            // Intel: ANV, and hasvk for the generations before Gen9.
+            "0x8086" => &["*intel*"],
+            // NVIDIA: its own driver, or Mesa's NVK.
+            "0x10de" => &["*nvidia*", "*nouveau*"],
+            // A virtual machine's virtio-gpu: Venus.
+            "0x1af4" => &["*virtio*"],
+            _ => return None,
+        };
+        for name in names {
+            if !globs.contains(name) {
+                globs.push(name);
+            }
+        }
+    }
+    (!globs.is_empty()).then(|| globs.join(","))
 }
 
 /// Keeps GTK off the desktop portal for the run when none runs at start.
