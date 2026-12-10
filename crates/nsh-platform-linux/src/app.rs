@@ -1082,17 +1082,38 @@ fn preload_vulkan_driver() {
     // Once GTK has opened the display: before, its start makes threads
     // (fontconfig's, the bus's) and loads its input method modules, each of
     // which would wait for the whole load (glibc holds its loader locks
-    // while it relocates, and a new thread takes one for its TLS).
-    // SAFETY: GDK's display manager singleton, made on the main thread
-    // before GTK starts (it reads `GDK_BACKEND`, as `gtk_init` would).
-    let manager: gtk::gdk::DisplayManager =
-        unsafe { glib::translate::from_glib_none(gtk::gdk::ffi::gdk_display_manager_get()) };
-    let once = std::cell::Cell::new(true);
-    manager.connect_display_opened(move |_, _| {
-        if once.replace(false) {
-            spawn_vulkan_preload(devices);
+    // while it relocates, and a new thread takes one for its TLS). GDK's
+    // display manager cannot be asked before `gtk_init`: the display's
+    // `opened` signal is watched by its type instead.
+    use glib::gobject_ffi;
+    unsafe extern "C" fn opened(
+        _: *mut gobject_ffi::GSignalInvocationHint,
+        _: std::ffi::c_uint,
+        _: *const gobject_ffi::GValue,
+        devices: glib::ffi::gpointer,
+    ) -> glib::ffi::gboolean {
+        spawn_vulkan_preload(!devices.is_null());
+        // Once.
+        glib::ffi::GFALSE
+    }
+    // SAFETY: GdkDisplay's type and class (registering a type and its
+    // signals needs no display); the hook runs on the main thread, where
+    // GTK opens the display.
+    unsafe {
+        let ty = gtk::gdk::ffi::gdk_display_get_type();
+        let class = gobject_ffi::g_type_class_ref(ty);
+        let signal = gobject_ffi::g_signal_lookup(c"opened".as_ptr(), ty);
+        gobject_ffi::g_type_class_unref(class);
+        if signal != 0 {
+            gobject_ffi::g_signal_add_emission_hook(
+                signal,
+                0,
+                Some(opened),
+                if devices { 1usize as glib::ffi::gpointer } else { std::ptr::null_mut() },
+                None,
+            );
         }
-    });
+    }
 }
 
 fn spawn_vulkan_preload(devices: bool) {
