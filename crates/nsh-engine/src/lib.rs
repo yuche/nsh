@@ -1661,6 +1661,25 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 /// once): a task that keeps waking itself leaves the engine busy.
 const MAX_FLUSH_ROUNDS: usize = 64;
 
+impl Message {
+    /// A name for startup traces.
+    fn kind(&self) -> &'static str {
+        match self {
+            Message::Event(..) => "event",
+            Message::Wake => "wake",
+            Message::Environment(..) => "environment",
+            Message::Displays(..) => "displays",
+            Message::RootSize(..) => "root_size",
+            Message::Resize(..) => "resize",
+            Message::Frame => "frame",
+            Message::Fetch(..) => "fetch",
+            Message::ComponentSize(..) => "component_size",
+            Message::FontsChanged => "fonts_changed",
+            _ => "other",
+        }
+    }
+}
+
 enum Message {
     Event(NodeId, EventKind, EventPayload),
     Scroll(NodeId, Point<Points>, u32),
@@ -2524,6 +2543,15 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
         };
         let running = with_autorelease_pool(|| {
             let started = driver.state.perf.is_some().then(Instant::now);
+            {
+                static WAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                perf::startup_mark_first(
+                    &WAKES,
+                    40,
+                    "wake",
+                    format_args!("kind={}", message.as_ref().map_or("deadline", Message::kind)),
+                );
+            }
             if let Some(message) = message {
                 let until = Instant::now() + COALESCE_LONGEST;
                 if !driver.handle(message, rx) {
@@ -2540,6 +2568,10 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
                 }
             }
             driver.turn();
+            {
+                static TURNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                perf::startup_mark_first(&TURNS, 40, "turn_end", format_args!(""));
+            }
             driver.state.record_perf(started);
             driver.read_perf_stats();
             // A quiet moment collects only with nothing queued; a queue that
