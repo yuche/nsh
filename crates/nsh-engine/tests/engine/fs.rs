@@ -351,9 +351,9 @@ import fs from "fs/promises";
 import * as namespace from "fs/promises";
 const absoluteLink = ABSOLUTE;
 (async () => {
-  const expected = ["default", "exists", "lstat", "mkdir", "readFile", "readdir", "readlink", "rename", "rmdir", "stat", "unlink", "writeFile"];
+  const expected = ["TextFile", "default", "exists", "lstat", "mkdir", "readFile", "readTextFile", "readdir", "readlink", "rename", "rmdir", "stat", "unlink", "writeFile"];
   if (JSON.stringify(Object.keys(namespace).sort()) !== JSON.stringify(expected.sort())) throw Error("exports differ: " + Object.keys(namespace));
-  if (fs.readFile !== namespace.readFile) throw Error("default and named exports differ");
+  if (fs.readFile !== namespace.readFile || fs.readTextFile !== namespace.readTextFile) throw Error("default and named exports differ");
   // A function returning a promise never throws: wrong arguments reject
   // with a TypeError, a path no grant covers with ERR_ACCESS_DENIED.
   let usage = 0;
