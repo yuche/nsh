@@ -180,6 +180,7 @@ pub(super) fn run() {
             false,
         )
     };
+    // SAFETY: Rust owns the window until the check is complete.
     unsafe { window.setReleasedWhenClosed(false) };
     let app = AppView::new(
         mtm,
@@ -293,4 +294,129 @@ pub(super) fn run() {
     assert_eq!(sink.other.size.width, 0.0, "{:?}", sink.other);
     eprintln!("sink_text ok");
     window.close();
+}
+
+/// The provider reads on a platform query, never when mounted or replaced.
+static READS: std::sync::Mutex<Vec<std::ops::Range<usize>>> = std::sync::Mutex::new(Vec::new());
+
+#[component]
+fn DocumentScreen() -> impl IntoElement {
+    let revision = signal(0_u8);
+    let input = sink("lazy")
+        .accessibility_value(Some(AccessibilityValue {
+            text_selection: Some((1, 3)),
+            ..Default::default()
+        }))
+        .accessibility_document(move || {
+            let source = match revision.get() {
+                0 => "a🦀尾",
+                1 => "x🦁尾",
+                _ => return None,
+            };
+            let units: Vec<_> = source.encode_utf16().collect();
+            Some(nsh_core::AccessibilityDocument::new(
+                units.len(),
+                move |r| {
+                    READS.lock().unwrap().push(r.clone());
+                    units[r].to_vec()
+                },
+            ))
+        });
+    view()
+        .flex_1()
+        .child(view().w(px(300.)).h(px(80.)).child(input))
+        .child(
+            view()
+                .test_id("next")
+                .w(px(30.))
+                .h(px(25.))
+                .role(AccessibilityRole::Button)
+                .on_press(move || revision.set(revision.get() + 1)),
+        )
+}
+
+/// Exercise both NSAccessibility selectors and the parameterized attributes
+/// used by external clients, without displaying the test window.
+pub(super) fn document() {
+    let mtm = MainThreadMarker::new().unwrap();
+    let _application = NSApplication::sharedApplication(mtm);
+    // SAFETY: a main-thread window retained for the duration of the test.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(400., 250.)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: Rust owns the window until the check is complete.
+    unsafe { window.setReleasedWhenClosed(false) };
+    let app = AppView::new(
+        mtm,
+        AppOptions {
+            size: (400, 250),
+            ..Default::default()
+        },
+    );
+    window.setContentView(Some(&app.view()));
+    app.load(Root::of::<DocumentScreen>().into());
+    let root = app.view();
+    let until = Instant::now() + Duration::from_secs(5);
+    while find_by_id(&root, "next").is_none() {
+        assert!(Instant::now() < until, "document input did not mount");
+        pump(10);
+    }
+    let host = find_by_id(&root, "lazy").unwrap();
+    let field = find_text_view(&root, "lazy");
+    let next = find_by_id(&root, "next").unwrap();
+    for expected in ["a🦀尾", "x🦁尾"] {
+        // SAFETY: NSAccessibility getters and parameterized attributes on the main thread.
+        unsafe {
+            let count: isize = msg_send![&*field, accessibilityNumberOfCharacters];
+            let host_count: isize = msg_send![&*host, accessibilityNumberOfCharacters];
+            assert_eq!(host_count, count);
+            let selected: NSRange = msg_send![&*field, accessibilitySelectedTextRange];
+            assert_eq!((count, selected), (4, NSRange::new(1, 2)));
+            assert!(
+                READS.lock().unwrap().is_empty(),
+                "mount or length queried the document"
+            );
+            for element in [&*host, &*field as &NSView] {
+                let full: Retained<NSString> = msg_send![element, accessibilityValue];
+                assert_eq!(full.to_string(), expected);
+                let range: NSRange = NSRange::new(1, 1);
+                let half: Retained<NSString> = msg_send![element, accessibilityStringForRange: range];
+                assert_eq!(half.length(), 1);
+                assert_eq!(
+                    half.characterAtIndex(0),
+                    expected.encode_utf16().nth(1).unwrap()
+                );
+                let empty: Retained<NSString> =
+                    msg_send![element, accessibilityStringForRange: NSRange::new(4, 0)];
+                assert_eq!(empty.length(), 0);
+            }
+            let attribute = NSString::from_str("AXStringForRange");
+            let parameter = NSValue::valueWithRange(NSRange::new(1, 2));
+            let substring: Retained<NSString> =
+                msg_send![&*field, accessibilityAttributeValue: &*attribute, forParameter: &*parameter];
+            assert_eq!(
+                substring.to_string(),
+                expected.chars().nth(1).unwrap().to_string()
+            );
+            let selected: Retained<NSString> = msg_send![&*field, accessibilitySelectedText];
+            assert_eq!(selected.to_string(), substring.to_string());
+        }
+        assert_eq!(
+            std::mem::take(&mut *READS.lock().unwrap()),
+            [0..4, 1..2, 0..4, 1..2, 1..3, 1..3]
+        );
+        assert!(next.accessibilityPerformPress());
+        pump(200);
+    }
+    // SAFETY: clearing the provider restores the original NSTextView's text.
+    let own: Retained<NSString> = unsafe { msg_send![&*field, accessibilityValue] };
+    assert_eq!(own.to_string(), "Hel");
+    assert!(READS.lock().unwrap().is_empty());
+    assert!(!window.isVisible());
 }

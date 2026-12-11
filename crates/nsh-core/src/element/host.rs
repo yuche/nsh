@@ -744,6 +744,18 @@ pub fn native(name: &str) -> NativeView {
 }
 
 impl Input {
+    /// Publishes the immutable text of a multiline keyboard sink to native
+    /// accessibility clients. Its selection and bounds come from `accessibility_value`.
+    /// Removing the snapshot restores the input's usual accessibility text.
+    pub fn accessibility_document(
+        self,
+        document: impl IntoReactive<Option<crate::AccessibilityDocument>>,
+    ) -> Self {
+        self.bind_prop(document, |value| {
+            Prop::Accessibility(crate::AccessibilityProp::Document(value))
+        })
+    }
+
     /// The text, when the component controls it (update it from
     /// [`Self::on_change`]).
     pub fn value(self, text: impl IntoReactive<String>) -> Self {

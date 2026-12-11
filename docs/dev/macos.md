@@ -1130,3 +1130,9 @@ them may never end. The backend requests promised files on drop and delivers the
 event once those files and any inline pictures have been read. The drop operation
 prefers Copy and falls back to Generic if the source offers it (`drop_operation`).
 Move and Link operations are refused, including at `prepareForDragOperation:`.
+
+A native multiline input can publish an immutable UTF-16 text snapshot with
+`Input::accessibility_document`. AppKit reads the snapshot when an accessibility
+client requests the value or a range. Character count and selection geometry
+do not read its text. Publish a new snapshot after an edit and retain it across
+selection changes. Clearing it restores the input's normal accessibility value.

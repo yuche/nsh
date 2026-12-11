@@ -8641,6 +8641,7 @@ impl<M: TextEngine> Core<M> {
                     AccessibilityProp::Role(v) => a.role = v,
                     AccessibilityProp::State(v) => a.state = v,
                     AccessibilityProp::Value(v) => a.value = v,
+                    AccessibilityProp::Document(v) => a.document = v,
                     AccessibilityProp::Hidden(v) => a.hidden = v,
                     AccessibilityProp::Important(accessible, hidden) => {
                         a.accessible = accessible;

@@ -296,6 +296,71 @@ pub struct AccessibilityActionDef {
 
 crate::static_reactive!(Vec<AccessibilityActionDef>: Vec<AccessibilityActionDef>);
 
+/// An immutable native document exposed to accessibility clients in UTF-16 code units.
+/// Cloning retains the same revision. Construct a new snapshot when its text changes.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct AccessibilityDocument(Arc<DocumentReader>);
+
+struct DocumentReader {
+    length: usize,
+    read: Box<dyn Fn(std::ops::Range<usize>) -> Vec<u16> + Send + Sync>,
+}
+
+impl AccessibilityDocument {
+    /// Creates a snapshot with a known UTF-16 length. The callback must return the
+    /// exact units of a valid range, including an isolated half of a surrogate pair.
+    /// It may run on a platform UI thread and must read only immutable native data.
+    pub fn new(
+        length: usize,
+        read: impl Fn(std::ops::Range<usize>) -> Vec<u16> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(DocumentReader {
+            length,
+            read: Box::new(read),
+        }))
+    }
+
+    /// Returns this revision's UTF-16 length without accessing its text.
+    pub fn len_utf16(&self) -> usize {
+        self.0.length
+    }
+
+    /// Reads an exact range. An invalid range or a short or long response returns
+    /// `None`. An empty range through the end of the document needs no callback.
+    pub fn units(&self, start: usize, length: usize) -> Option<Vec<u16>> {
+        let end = start.checked_add(length)?;
+        if end > self.len_utf16() {
+            return None;
+        }
+        if length == 0 {
+            return Some(Vec::new());
+        }
+        let units = (self.0.read)(start..end);
+        (units.len() == length).then_some(units)
+    }
+}
+
+impl Default for AccessibilityDocument {
+    fn default() -> Self {
+        Self::new(0, |_| Vec::new())
+    }
+}
+
+impl std::fmt::Debug for AccessibilityDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessibilityDocument")
+            .field("length", &self.len_utf16())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for AccessibilityDocument {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Accessibility of one view.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Accessibility {
@@ -319,6 +384,8 @@ pub struct Accessibility {
     pub state: AccessibilityState,
     /// `accessibilityValue`.
     pub value: Option<AccessibilityValue>,
+    /// A native multiline input’s document, read in ranges by accessibility clients.
+    pub document: Option<AccessibilityDocument>,
     /// `accessibilityElementsHidden` / `importantForAccessibility:
     /// "no-hide-descendants"`: hide the view and its subtree.
     pub hidden: bool,
@@ -465,6 +532,9 @@ pub enum AccessibilityProp {
     /// `aria-orientation` (web): set by a component from its own
     /// orientation (a `Tabs`'s), never from JS.
     Orientation(Option<crate::geometry::Axis>),
+    /// A native document revision supplied by the input’s owner.
+    #[prop(internal, reset = AccessibilityProp::Document(None))]
+    Document(Option<AccessibilityDocument>),
 }
 
 /// Android's press ripple (`android={{ ripple }}`).

@@ -79783,3 +79783,30 @@ fn equal_texts_in_a_batch_share_one_request() {
     batched.commit().unwrap();
     assert_eq!(*batched.text_engine.batched.borrow(), [3, 3]);
 }
+
+#[test]
+fn accessibility_document_reads_only_valid_utf16_ranges() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::AccessibilityDocument;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let units: Vec<u16> = "a🦀b".encode_utf16().collect();
+    let expected = units.clone();
+    let snapshot = AccessibilityDocument::new(units.len(), move |r| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        units[r].to_vec()
+    });
+    assert_eq!(snapshot.len_utf16(), 4);
+    assert_eq!(snapshot.clone(), snapshot);
+    assert_eq!(snapshot.units(4, 0), Some(Vec::new()));
+    assert_eq!(snapshot.units(5, 0), None);
+    assert_eq!(snapshot.units(usize::MAX, 2), None);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(snapshot.units(2, 1).unwrap(), expected[2..3]);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(AccessibilityDocument::new(2, |_| vec![0]).units(0, 2), None);
+}

@@ -21,6 +21,10 @@ mod table;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    sink_text::document();
+    if std::env::args().any(|arg| arg == "--document") {
+        return;
+    }
     macos::run();
     table::run();
     input_confirm::run();

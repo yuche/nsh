@@ -1625,18 +1625,41 @@ define_class!(
             })
         }
 
+        #[unsafe(method(accessibilityNumberOfCharacters))]
+        fn accessibility_document_length(&self) -> isize {
+            match crate::access::document(&NshView(self.retain())) {
+                Some(doc) => isize::try_from(doc.len_utf16()).unwrap_or(isize::MAX),
+                // SAFETY: NSView's own character count.
+                None => unsafe { msg_send![super(self), accessibilityNumberOfCharacters] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityStringForRange:))]
+        fn accessibility_document_range(&self, range: NSRange) -> Option<Retained<NSString>> {
+            match crate::access::document(&NshView(self.retain())) {
+                Some(doc) => crate::access::document_string(&doc, range.location, range.length),
+                // SAFETY: NSView's own implementation of the accessibility selector.
+                None => unsafe { msg_send![super(self), accessibilityStringForRange: range] },
+            }
+        }
+
         // Its value, else for static text that folds its content (an
         // option, a tree item) the texts in it
         // ([`crate::access::content_value`]).
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<AnyObject>> {
-            // SAFETY: NSView's own value, as `setAccessibilityValue:` set it.
-            let own: Option<Retained<AnyObject>> =
-                unsafe { msg_send![super(self), accessibilityValue] };
-            own.or_else(|| {
-                crate::access::content_value(&NshView(self.retain()))
-                    .map(|name| Retained::into_super(Retained::into_super(NSString::from_str(&name))))
-            })
+            let view = NshView(self.retain());
+            if let Some(doc) = crate::access::document(&view) {
+                crate::access::document_string(&doc, 0, doc.len_utf16()).map(Into::into)
+            } else {
+                // SAFETY: NSView's own value, as `setAccessibilityValue:` set it.
+                let own: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![super(self), accessibilityValue] };
+                own.or_else(|| {
+                    crate::access::content_value(&view)
+                        .map(|name| Retained::into_super(Retained::into_super(NSString::from_str(&name))))
+                })
+            }
         }
 
         // The app's custom actions ([`crate::access::custom_actions`]),

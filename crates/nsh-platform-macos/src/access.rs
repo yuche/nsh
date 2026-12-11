@@ -592,6 +592,7 @@ enum Value {
 /// Everything set on a view's accessibility attributes.
 #[derive(Debug, Clone, PartialEq)]
 struct Spec {
+    document: Option<nsh_core::AccessibilityDocument>,
     role: Ax,
     label: Option<String>,
     help: Option<String>,
@@ -831,7 +832,7 @@ pub(crate) struct EditorField {
 /// editor's text, selection and selection's rects.
 pub(crate) struct SinkText {
     /// The editor's text.
-    pub(crate) value: Arc<str>,
+    value: SinkValue,
     /// The selection in it, UTF-16 offsets.
     pub(crate) selection: (u32, u32),
     /// The selection's rects, relative to the input.
@@ -842,6 +843,35 @@ pub(crate) struct SinkText {
     pub(crate) parent: Retained<NSView>,
 }
 
+enum SinkValue {
+    Text(Arc<str>),
+    Document(nsh_core::AccessibilityDocument),
+}
+
+/// NSString copies UTF-16 units and preserves a range ending inside a surrogate pair.
+pub(crate) fn document_string(
+    doc: &nsh_core::AccessibilityDocument,
+    start: usize,
+    len: usize,
+) -> Option<Retained<NSString>> {
+    let mut units = doc.units(start, len)?;
+    if units.is_empty() {
+        return Some(NSString::from_str(""));
+    }
+    // SAFETY: the initialized `units` buffer lives throughout the copying initializer.
+    Some(unsafe {
+        NSString::initWithCharacters_length(
+            NSString::alloc(),
+            std::ptr::NonNull::from(&mut units[0]),
+            units.len(),
+        )
+    })
+}
+
+pub(crate) fn document(view: &NshView) -> Option<nsh_core::AccessibilityDocument> {
+    view.try_state()?.props().accessibility.document.clone()
+}
+
 impl SinkText {
     /// The text box's frame on screen.
     pub(crate) fn frame(&self) -> Option<NSRect> {
@@ -850,13 +880,31 @@ impl SinkText {
 
     /// The UTF-16 length of the text.
     pub(crate) fn len(&self) -> usize {
-        self.value.encode_utf16().count()
+        match &self.value {
+            SinkValue::Text(s) => s.encode_utf16().count(),
+            SinkValue::Document(d) => d.len_utf16(),
+        }
     }
 
-    /// The text of the UTF-16 `range`, clamped to the text.
-    pub(crate) fn string_for(&self, start: usize, len: usize) -> String {
-        let units: Vec<u16> = self.value.encode_utf16().skip(start).take(len).collect();
-        String::from_utf16_lossy(&units)
+    pub(crate) fn full(&self) -> Option<Retained<NSString>> {
+        match &self.value {
+            SinkValue::Text(s) => Some(NSString::from_str(s)),
+            SinkValue::Document(d) => document_string(d, 0, d.len_utf16()),
+        }
+    }
+
+    /// The substring in UTF-16 coordinates, clamped as for the eager text value.
+    pub(crate) fn string_for(&self, start: usize, len: usize) -> Option<Retained<NSString>> {
+        match &self.value {
+            SinkValue::Text(s) => {
+                let units: Vec<_> = s.encode_utf16().skip(start).take(len).collect();
+                Some(NSString::from_str(&String::from_utf16_lossy(&units)))
+            }
+            SinkValue::Document(d) => {
+                let start = start.min(d.len_utf16());
+                document_string(d, start, len.min(d.len_utf16() - start))
+            }
+        }
     }
 
     /// Where the UTF-16 range `start..start + len` is drawn, on screen: the
@@ -865,8 +913,8 @@ impl SinkText {
     /// none, as the editor gives no rects for other text.
     pub(crate) fn frame_for(&self, start: usize, len: usize) -> Option<NSRect> {
         let (from, to) = (self.selection.0 as usize, self.selection.1 as usize);
-        let at_selection =
-            (start == from && start + len == to) || (len == 0 && (start == from || start == to));
+        let at_selection = (start == from && start.checked_add(len) == Some(to))
+            || (len == 0 && (start == from || start == to));
         if !at_selection {
             return None;
         }
@@ -896,15 +944,25 @@ pub(crate) fn editor_field(view: &NshView) -> Option<EditorField> {
         help: a.help_text(None),
         disabled: a.state.disabled,
         invalid: a.state.invalid,
-        text: a.value.as_ref().and_then(|v| {
+        text: (|| {
+            let v = a.value.as_ref();
+            let (value, selection) = match &a.document {
+                Some(doc) => (
+                    SinkValue::Document(doc.clone()),
+                    v.and_then(|v| v.text_selection).unwrap_or_default(),
+                ),
+                None => (SinkValue::Text(v?.text.clone()?), v?.text_selection?),
+            };
             Some(SinkText {
-                value: v.text.clone()?,
-                selection: v.text_selection?,
-                rects: v.text_selection_rects.clone(),
+                value,
+                selection,
+                rects: v
+                    .map(|v| v.text_selection_rects.clone())
+                    .unwrap_or_default(),
                 input: view.ns().retain(),
                 parent: superview(view.ns())?,
             })
-        }),
+        })(),
     })
 }
 
@@ -1134,10 +1192,21 @@ fn update(view: &NshView) -> bool {
     if spec.role == Ax::Alert {
         ANY_ALERT.set(true);
     }
+    let document_changed = old.as_ref().is_some_and(|o| o.document != spec.document);
     let label_changed = old.is_some_and(|o| o.label != spec.label);
     let is_text = view.state().text.is_some();
     let label = spec.label.clone();
     view.state_mut().access_mut().spec = Some(Box::new(spec));
+    if document_changed {
+        let element = crate::text_input::accessibility_element(view);
+        // SAFETY: AppKit's value-changed notification on this mounted accessibility element.
+        unsafe {
+            objc2_app_kit::NSAccessibilityPostNotification(
+                &element,
+                objc2_app_kit::NSAccessibilityValueChangedNotification,
+            )
+        };
+    }
     if appeared {
         read_when_applied(view.clone());
     } else if label_changed && !is_text {
@@ -1629,6 +1698,7 @@ fn spec_for(
         ),
     };
     Spec {
+        document: a.document.clone(),
         role,
         label,
         help: a.help_text(None),
