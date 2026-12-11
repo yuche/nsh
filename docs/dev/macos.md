@@ -317,7 +317,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   Where the app has not drawn yet, the surface's background shows: the app's top view's opaque background when it
   fills the root (`system.rs`), else white / neutral-950 by the scheme.
 - **Text is typeset on the engine thread** by CoreText (`text.rs`, the iOS engine with `NSFont`); the main thread
-  draws the finished `CTLine`s. A final layout is made when first read (`CoreTextLayout`), so text nothing shows is
+  draws the finished `CTLine`s. Adjacent spans that resolve to the same font share one CoreText font attribute.
+  Drawing still reads the color of each span. A final layout is made when first read (`CoreTextLayout`), so text nothing shows is
   not typeset twice; when that read is the main thread's, it holds the text's lock for the time of one layout. Once
   its lines exist the layout lets go of what typeset them, so a laid-out text keeps only its lines after the core
   releases its prepared text. Texts with attachments are made at once on the engine.

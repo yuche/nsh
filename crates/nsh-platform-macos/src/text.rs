@@ -527,6 +527,8 @@ unsafe impl Sync for CoreTextLayout {}
 pub struct CoreTextEngine {
     fonts: FontCache,
     paragraphs: ParagraphStyles,
+    #[cfg(test)]
+    separate_font_spans: bool,
 }
 
 // SAFETY: both caches are behind `Mutex`es, and what they hold (fonts and
@@ -762,17 +764,45 @@ impl CoreTextEngine {
                 );
             }
         }
+        // Draw reads colors from the original spans. CoreText needs the font
+        // attribute only once across adjacent spans that use the same font.
+        let mut stretch: Option<(CFIndex, CFIndex, CFRetained<CTFont>)> = None;
+        let flush = |stretch: &mut Option<(CFIndex, CFIndex, CFRetained<CTFont>)>| {
+            if let Some((start, end, font)) = stretch.take() {
+                set(
+                    CFRange {
+                        location: start,
+                        length: end - start,
+                    },
+                    // SAFETY: an immutable CoreText attribute key.
+                    unsafe { kCTFontAttributeName },
+                    font.as_ref(),
+                );
+            }
+        };
         for span in &text.spans {
             let range = CFRange {
                 location: span.start as CFIndex,
                 length: (span.end - span.start) as CFIndex,
             };
             let style = &span.style;
-            set(
-                range,
-                unsafe { kCTFontAttributeName },
-                self.fonts.get(style).as_ref(),
-            );
+            let font = self.fonts.get(style);
+            #[cfg(test)]
+            if self.separate_font_spans {
+                flush(&mut stretch);
+            }
+            match &mut stretch {
+                Some((_, end, f))
+                    if *end == range.location
+                        && CFRetained::as_ptr(f) == CFRetained::as_ptr(&font) =>
+                {
+                    *end = range.location + range.length;
+                }
+                _ => {
+                    flush(&mut stretch);
+                    stretch = Some((range.location, range.location + range.length, font));
+                }
+            }
             // A zero kern attribute disables CoreText's automatic kerning;
             // omitting it preserves the font's default. Nonzero spacing
             // retains the existing letterSpacing behavior.
@@ -837,6 +867,7 @@ impl CoreTextEngine {
                 set(range, background_key(), node.as_ref());
             }
         }
+        flush(&mut stretch);
         // Attachments: their placeholders take the attachment's width and
         // its extent around the baseline (`verticalAlign`), and draw
         // nothing ([`draw`] skips their runs).
@@ -4077,6 +4108,45 @@ mod tests {
     use nsh_core::{AttributedText, Points, ResolvedTextStyle, Size, TextEngine, VerticalAlign};
 
     use super::CoreTextEngine;
+
+    #[test]
+    fn merging_adjacent_font_attributes_preserves_line_geometry() {
+        let merged = CoreTextEngine::default();
+        let separate = CoreTextEngine {
+            separate_font_spans: true,
+            ..Default::default()
+        };
+        for mixed_fonts in [false, true] {
+            let mut text = AttributedText::default();
+            for (i, part) in ["of", "fice ", "AV", "ATAR ", "café ", "fi", "re\n", "tail"]
+                .iter()
+                .enumerate()
+            {
+                text.push(
+                    part,
+                    ResolvedTextStyle {
+                        font_size: Points(if mixed_fonts && i == 3 { 25.0 } else { 17.0 }),
+                        color: nsh_core::Color(if i % 2 == 0 { 0x215f9aff } else { 0xa03f26ff }),
+                        ..Default::default()
+                    },
+                );
+            }
+            let expected = separate.prepare(&text);
+            let actual = merged.prepare(&text);
+            for width in [None, Some(Points(54.0))] {
+                let size = separate.measure(&expected, width);
+                assert_eq!(merged.measure(&actual, width), size);
+                let lines = separate.lines(&separate.layout(&expected, size));
+                if width.is_some() {
+                    assert!(lines.len() > 2);
+                } else {
+                    assert_eq!(lines.len(), 2);
+                }
+                // TextLine includes UTF-16 range, origin, width, height and ascent.
+                assert_eq!(merged.lines(&merged.layout(&actual, size)), lines);
+            }
+        }
+    }
 
     #[test]
     fn batch_prepared_texts_measure_as_texts_prepared_alone() {
