@@ -107,6 +107,32 @@ for (let i = 0; i < args.length; i++) {
   if (!a.startsWith('-') && /\.(o|a|rlib)$/.test(a) && fs.existsSync(a)) { out.push(take(a)); continue; }
   out.push(a);
 }
+// The code apps run while they start first, in the order they run it (`startup-order.txt`, see
+// startup-order.sh): each name in the list, a demangled path without the crates' hashes, is
+// every function of the kit's objects that demangles to it. A name no object has is skipped,
+// and so is a symbol `ld.lld` does not find.
+const listed = path.join(__dirname, '..', 'startup-order.txt');
+if (fs.existsSync(listed)) {
+  const files = [...names].map(n => path.join(lib, n));
+  const nm = spawnSync('nm', ['--defined-only', '--format=posix', ...files], { encoding: 'utf8', maxBuffer: 1 << 30 });
+  if (nm.status) { console.error(nm.stderr); process.exit(1); }
+  const symbols = [...new Set(nm.stdout.split('\n')
+    .map(l => l.split(' '))
+    .filter(f => f.length >= 3 && !f[0].endsWith(':') && /^[TtWw]$/.test(f[1]))
+    .map(f => f[0]))];
+  const filt = spawnSync('c++filt', { input: symbols.join('\n') + '\n', encoding: 'utf8', maxBuffer: 1 << 30 });
+  if (filt.status) { console.error(filt.stderr); process.exit(1); }
+  const byName = new Map();
+  filt.stdout.split('\n').slice(0, symbols.length).forEach((d, i) => {
+    const key = d.replace(/\[[0-9a-f]{16}\]/g, '');
+    byName.has(key) ? byName.get(key).push(symbols[i]) : byName.set(key, [symbols[i]]);
+  });
+  const want = fs.readFileSync(listed, 'utf8').split('\n').filter(Boolean);
+  const order = [...new Set(want.flatMap(n => byName.get(n) ?? []))];
+  fs.writeFileSync(path.join(kit, 'order.txt'), order.join('\n') + '\n');
+  out.push('--symbol-ordering-file=${KIT}/order.txt', '--no-warn-symbol-ordering');
+  console.log(`start-up order: ${want.filter(n => byName.has(n)).length} of ${want.length} functions`);
+}
 // The runner shipped is stripped; so is the one linked again.
 out.push('--strip-all');
 fs.writeFileSync(path.join(kit, 'link.rsp'), out.map(a => `"${a.replace(/"/g, '\\"')}"`).join('\n') + '\n');

@@ -2026,6 +2026,39 @@ Priorities for further implementation, with before/after measurements on the sam
 Track first-frame and settled RSS, PSS, USS, process-tree memory where appropriate, image-cache costs and page
 identity. Keep fresh storage and equal dimensions across comparisons; retain launch ranges and rendering failures.
 
+## Linux runner start-up code order
+
+The Linux release runner's link kit orders the code `nsh package` links by `crates/nsh-linux-app/startup-order.txt`:
+the functions apps run while they start, in the order they first run, as demangled paths without the crates' hashes so
+that the list outlives version and feature changes. `link-kit.js` expands each name to the symbols of the kit's objects
+and passes them to `ld.lld --symbol-ordering-file`; a function the list misses stays where it was.
+`script/startup-order.sh` writes the list: it packages apps with a copy of the kit that keeps the symbol table and starts
+each under `script/fn-trace.c`, a one-shot breakpoint on every function entry. Rerun it after changes that move much of
+the start-up code. The cargo-built runner (an app with Rust of its own) is not ordered.
+
+Why: a start of the viewer benchmark's Code Viewer runs 3,389 of the runner's 35,294 functions, 4.5 MB of its 26 MB of
+code, spread over the whole code section. Each first call maps the 64 KB around it (fault-around), and reads 128 KB when
+the runner is not in the page cache (exec mappings are read around even under `MADV_RANDOM`), so 15 MiB of the runner's
+code stayed resident and 18 MiB of it was read to start.
+
+Measured on NixOS (RX 9070, headless sway, the Code Viewer opening a 68 KB Rust file, 9 launches each), this change
+against its parent (`f6184d159`): with only the app's own files evicted, first full-width text 111.6 → 94.6 ms; warm 80.0 → 79.4 ms;
+PSS 70.9 → 61.3 MiB (the runner's own mappings 19.0 → 9.4 MiB). The Markdown Viewer's PSS 71.6 → 62.1 MiB. Both
+executables were rewritten in the same session first: on this SSD, cold reads of a file written hours earlier were up to
+45% slower than of a fresh copy of it, which skews cold comparisons between binaries by up to ~20 ms.
+
+The list covers the apps it was made from (`examples/counter`, `tasks`, `gallery` and the benchmark's two viewers). A
+list from the examples alone has 76% of the Code Viewer's functions and gets about 40% of the gain (112.1 → 104.4 ms,
+71.8 → 68.1 MiB): every function it misses still costs a 64 KB window. On `main` (`c118f35bf`) the list saves the same
+memory (102.9 → 93.2 MiB) but no time: the first frame there waits for the main thread's Vulkan setup, and the engine's
+earlier content only moves the text's first layout into the first frame.
+
+Other ways to find the list fell short: perf sampling (50 kHz, 15 starts) put 93% of the samples in the first 2 MiB but
+saved 1 MiB, since functions a start runs once are rarely sampled; a major-fault trace missed most functions run, the
+kernel having read them around another fault. Also measured on the same files, with no effect on time: packed relative
+relocations (`-z pack-relative-relocs`, kept for 1.0 MiB less resident per app), a position-dependent runner, and reading
+the whole runner ahead when `main` starts.
+
 ## Apple truncated text measurement
 
 `cargo test -p nsh-platform-macos --lib measure_truncated_texts -- --ignored --nocapture --test-threads=1`
