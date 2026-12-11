@@ -136,11 +136,11 @@ struct FileReader(nsh_core::runtime::TextFile);
 
 #[nsh_core::element::class]
 impl FileReader {
-    pub fn new(file: nsh_core::runtime::TextFile) -> Self {
+    pub(crate) fn new(file: nsh_core::runtime::TextFile) -> Self {
         Self(file)
     }
 
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.0.as_str().to_owned()
     }
 }
