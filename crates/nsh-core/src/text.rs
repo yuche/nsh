@@ -824,6 +824,11 @@ impl AttachmentCopyText {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static APPROX_METRIC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl AttributedText {
     /// Whether the text was made selectable (`userSelect: "text"`, `select-text`).
     pub fn is_selectable(&self) -> bool {
@@ -868,6 +873,8 @@ impl AttributedText {
     /// the tallest [`ResolvedTextStyle::approx_line_height`] across spans,
     /// shared by [`ApproxTextEngine`] and offscreen text estimates.
     pub(crate) fn approx_metrics(&self) -> (Points, Points) {
+        #[cfg(test)]
+        APPROX_METRIC_READS.set(APPROX_METRIC_READS.get() + 1);
         if self.spans.is_empty() {
             let font = px(14.0);
             return (font, font * 1.2);

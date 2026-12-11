@@ -16252,11 +16252,12 @@ fn estimate_text(
     max_width: Option<f32>,
     line: Option<Points>,
 ) -> Size<Points> {
-    let (_, approx) = text_metrics(text);
+    // The font and line height are shared by every paragraph.
+    let (size, approx) = text_metrics(text);
     let mut width = 0.0f32;
     let mut lines = 0u32;
     for paragraph in text.text.split('\n') {
-        let w = estimate_line(text, paragraph).0;
+        let w = estimate_line(size, paragraph).0;
         width = width.max(match max_width {
             Some(max) => w.min(max),
             None => w,
@@ -16321,10 +16322,9 @@ fn line_height<M: TextEngine>(
     Some(line)
 }
 
-/// The estimated advance of `run`, in `text`'s largest font: wide
+/// The estimated advance of `run` at font size `size` (its text's largest): wide
 /// characters (CJK, emoji) a font size each, others a little over half.
-fn estimate_line(text: &AttributedText, run: &str) -> Points {
-    let (size, _) = text_metrics(text);
+fn estimate_line(size: f32, run: &str) -> Points {
     Points(
         run.chars()
             .map(|c| {
@@ -16356,11 +16356,12 @@ fn min_content_width<M: TextEngine>(
     if cx.deferred {
         // Its longest word, estimated (not kept: measured once it is made).
         cx.estimated = true;
+        let (size, _) = text_metrics(&cx.text);
         return cx
             .text
             .text
             .split_whitespace()
-            .map(|word| estimate_line(&cx.text, word))
+            .map(|word| estimate_line(size, word))
             .fold(Points::ZERO, Points::max);
     }
     let text = &cx.text;

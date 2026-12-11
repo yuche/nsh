@@ -16189,6 +16189,41 @@ fn text_shrinks_to_fit_its_lines() {
 }
 
 #[test]
+fn deferred_estimates_read_span_metrics_once_for_many_lines_and_words() {
+    use crate::text::APPROX_METRIC_READS;
+    for lines in [2, 64] {
+        let mut text = crate::AttributedText::default();
+        for _ in 0..lines {
+            for (part, size) in [("one ", 12.), ("wide 文 ", 16.), ("last🌱\n", 20.)] {
+                text.push(
+                    part,
+                    crate::ResolvedTextStyle {
+                        font_size: px(size),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        assert!(text.spans.len() >= lines);
+        APPROX_METRIC_READS.set(0);
+        let size = super::estimate_text(&text, Some(95.), Some(px(22.)));
+        assert_eq!(size, size_pt(95., (3 * lines + 1) as f32 * 22.));
+        assert_eq!(APPROX_METRIC_READS.get(), 1);
+
+        let mut cx = super::TextContext::new(std::sync::Arc::new(text));
+        cx.deferred = true;
+        APPROX_METRIC_READS.set(0);
+        let width = super::min_content_width(
+            &crate::ApproxTextEngine,
+            &mut super::MeasureCache::default(),
+            &mut cx,
+        );
+        assert_eq!(width, px(64.));
+        assert_eq!(APPROX_METRIC_READS.get(), 1);
+    }
+}
+
+#[test]
 fn approx_engine_and_offscreen_text_estimate_agree_on_line_height() {
     let mut text = crate::AttributedText::default();
     text.push(
