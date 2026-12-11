@@ -4,6 +4,9 @@
 //! so this test runs without libtest's harness, on the process's own.
 
 #[cfg(target_os = "macos")]
+#[path = "../../../tests/compat/rust/accessibility-document.rs"]
+mod document_compat;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
@@ -21,6 +24,7 @@ mod table;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    document_compat::retained_revision();
     sink_text::document();
     if std::env::args().any(|arg| arg == "--document") {
         return;
