@@ -68,7 +68,12 @@ enum Message {
     /// A batch, when the engine handed it over (while a performance
     /// monitor measures), and the pictures of its texts the engine thread
     /// painted ([`crate::text::prerender`]).
-    Batch(MountBatch, Option<Instant>, crate::text::Rasters),
+    Batch(
+        MountBatch,
+        Option<Instant>,
+        crate::text::Rasters,
+        Option<(NodeId, nsh_core::scroll::KeyLanding)>,
+    ),
     Error(String),
     Frame,
     HotUpdateFailed,
@@ -98,7 +103,7 @@ fn supersede(queued: &mut VecDeque<Message>, rasters: &crate::text::Rasters) {
         if later.is_empty() {
             break;
         }
-        let Message::Batch(batch, _, earlier) = message else {
+        let Message::Batch(batch, _, earlier, None) = message else {
             break;
         };
         earlier.supersede(&mut batch.items, &mut later);
@@ -172,8 +177,12 @@ impl Sink {
     }
 }
 
-impl MountSink for Sink {
-    fn submit(&self, batch: MountBatch) {
+impl Sink {
+    fn send_batch(
+        &self,
+        batch: MountBatch,
+        landing: Option<(NodeId, nsh_core::scroll::KeyLanding)>,
+    ) {
         // The texts are painted here, off the main thread, which then only
         // shows them: Core Animation would draw each in its commit.
         let scale = f64::from_bits(self.raster_scale.load(Ordering::Relaxed));
@@ -186,7 +195,22 @@ impl MountSink for Sink {
             crate::text::prerender(&batch, scale, &mut state)
         };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
-        self.send(Message::Batch(batch, sent, rasters));
+        self.send(Message::Batch(batch, sent, rasters, landing));
+    }
+}
+
+impl MountSink for Sink {
+    fn submit(&self, batch: MountBatch) {
+        self.send_batch(batch, None);
+    }
+
+    fn submit_key_landing(
+        &self,
+        batch: MountBatch,
+        id: NodeId,
+        landing: nsh_core::scroll::KeyLanding,
+    ) {
+        self.send_batch(batch, Some((id, landing)));
     }
 
     fn report_error(&self, message: &str) {
@@ -941,7 +965,7 @@ impl Surface {
                 };
                 if wait {
                     let mut queued = self.queued.borrow_mut();
-                    if let Message::Batch(_, _, rasters) = &message {
+                    if let Message::Batch(_, _, rasters, None) = &message {
                         supersede(&mut queued, rasters);
                     }
                     queued.push_back(message);
@@ -974,12 +998,15 @@ impl Surface {
     /// batch (applied).
     fn handle(self: &Rc<Self>, message: Message, monitor: Option<&PerfMonitor>) -> bool {
         match message {
-            Message::Batch(batch, sent, rasters) => {
+            Message::Batch(batch, sent, rasters, landing) => {
                 if let (Some(monitor), Some(sent)) = (monitor, sent) {
                     monitor.record_latency(sent.elapsed());
                 }
                 self.mounter.borrow_mut().rasters = rasters;
                 self.apply(&batch);
+                if let Some((id, landing)) = landing {
+                    crate::scroll::finish_key_landing(self, id, landing);
+                }
                 return true;
             }
             Message::Error(message) => {

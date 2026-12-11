@@ -423,7 +423,7 @@ impl<M: TextEngine> Core<M> {
         if self.displays_none(scope) {
             return (false, true);
         }
-        let (x, y) = scroll.offset;
+        let (x, y) = scroll.mount_offset();
         let scroll_horizontal = scroll.horizontal;
         // Each reaches ahead of a scroll as far as its next frames take it.
         let ahead = scroll.lead(w, h, LEAD_STEPS);
@@ -439,7 +439,7 @@ impl<M: TextEngine> Core<M> {
             x + w * (1.0 + RECLAIM),
             y + h * (1.0 + RECLAIM),
         ));
-        let sight = scroll.lead(w, h, SIGHT_STEPS).widen((x, y, x + w, y + h));
+        let sight = scroll.mount_sight(w, h);
         let holders = self.view_holders();
         if self.cull_settled_epoch != self.cull_epoch
             || self.cull_settled_reclaim_epoch != self.reclaim_epoch
@@ -1373,10 +1373,31 @@ impl Lead {
 }
 
 impl super::ScrollState {
+    pub(super) fn mount_offset(&self) -> (f32, f32) {
+        match self.key_window {
+            Some(w) if w.origin.is_finite() && self.horizontal => (w.origin, self.offset.1),
+            Some(w) if w.origin.is_finite() => (self.offset.0, w.origin),
+            _ => self.offset,
+        }
+    }
+
+    /// Both ordinary culling and paced child creation must classify exactly
+    /// the same pixels as visible during the landing.
+    pub(super) fn mount_sight(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let (x, y) = self.mount_offset();
+        let pair = self.key_window.is_some_and(|k| !k.direct);
+        let right = x + if pair && self.horizontal { 2. * w } else { w };
+        let bottom = y + if pair && !self.horizontal { 2. * h } else { h };
+        self.lead(w, h, SIGHT_STEPS).widen((x, y, right, bottom))
+    }
+
     /// How far ahead of its viewport (`w` by `h`) `steps` of the user's
     /// last step reach, at most [`LEAD_MAX`] viewports; none after a
     /// longer step (a jump).
     pub(super) fn lead(&self, w: f32, h: f32, steps: f32) -> Lead {
+        if self.key_window.is_some() {
+            return Lead::default();
+        }
         let along = |step: f32, size: f32| match step.abs() <= size * LEAD_MAX {
             true => (step * steps).clamp(-size * LEAD_MAX, size * LEAD_MAX),
             false => 0.0,

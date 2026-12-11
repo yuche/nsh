@@ -48,6 +48,7 @@ const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
 /// What the engine thread sends the main thread.
 enum Message {
     Batch(MountBatch),
+    KeyLanding(MountBatch, NodeId, nsh_core::scroll::KeyLanding),
     Error(String),
     Frame,
     HotUpdateFailed,
@@ -214,6 +215,15 @@ impl MountSink for Sink {
 
     fn report_error(&self, message: &str) {
         self.send(Message::Error(message.to_owned()));
+    }
+
+    fn submit_key_landing(
+        &self,
+        batch: MountBatch,
+        id: NodeId,
+        landing: nsh_core::scroll::KeyLanding,
+    ) {
+        self.send(Message::KeyLanding(batch, id, landing));
     }
 
     fn request_frame(&self) {
@@ -884,6 +894,11 @@ impl Surface {
     /// Handles one message from the engine; whether it was a batch, applied.
     fn handle(self: &Rc<Self>, message: Message) -> bool {
         match message {
+            Message::KeyLanding(batch, id, landing) => {
+                self.apply(&batch);
+                crate::scroll::finish_key_landing(self, id, landing);
+                return true;
+            }
             Message::Batch(batch) => {
                 // While a resize's layout is still to come, what its
                 // batches cost is measured ([`ResizeCosts::apply`]).
@@ -1095,7 +1110,7 @@ impl Surface {
                 break;
             };
             let lays_out = match &message {
-                Message::Batch(_) | Message::Frame => true,
+                Message::Batch(_) | Message::KeyLanding(..) | Message::Frame => true,
                 Message::RootResized(i, ..) => *i == id,
                 Message::Error(_) | Message::HotUpdateFailed | Message::Run(_) => false,
             };

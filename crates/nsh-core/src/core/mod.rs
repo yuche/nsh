@@ -419,6 +419,14 @@ impl ComponentState {
     }
 }
 
+/// The content to keep mounted while a document-edge key owns this scroll.
+#[derive(Debug, Clone, Copy)]
+struct KeyWindow {
+    end: bool,
+    direct: bool,
+    origin: f32,
+}
+
 #[derive(Debug)]
 struct ScrollState {
     horizontal: bool,
@@ -447,6 +455,8 @@ struct ScrollState {
     zoom: f32,
     /// The content offset the platform reported.
     offset: (f32, f32),
+    /// The next viewport is part of a prepared keyboard landing.
+    key_window: Option<KeyWindow>,
     /// How far the platform's last report moved it, when the user (not the
     /// core's own scrolls) did: what it makes reaches ahead by it
     /// ([`ScrollState::lead`]).
@@ -495,6 +505,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            key_window: None,
             step: (0.0, 0.0),
             issued: 0,
             target: None,
@@ -1869,6 +1880,8 @@ pub struct Core<M: TextEngine> {
     culling: Vec<Key>,
     /// One of them scrolled, or culled a view, since they were looked at.
     cull_dirty: bool,
+    /// Scrolls whose symbolic edge needs reevaluation after layout.
+    key_windows: Vec<NodeId>,
     /// Culled views were made in this round: their styles go out in
     /// another.
     cull_made: bool,
@@ -2438,6 +2451,7 @@ impl<M: TextEngine> Core<M> {
             culls_content: true,
             culling: Vec::new(),
             cull_dirty: false,
+            key_windows: Vec::new(),
             reach: crate::animation::Reach::default(),
             cull_made: false,
             cells_framed: false,
@@ -3108,7 +3122,13 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if let Some(list) = node.list.as_mut() {
-            list.reported(if horizontal { x } else { y }, applied);
+            let actual = if horizontal { x } else { y };
+            let at = node
+                .scroll
+                .as_ref()
+                .and_then(|s| s.key_window)
+                .map_or(actual, |w| w.origin);
+            list.reported(at, applied);
         }
         self.cull_moved(key);
         if dependents {
@@ -3122,6 +3142,102 @@ impl<M: TextEngine> Core<M> {
         if moved && !self.overlays.is_empty() {
             self.overlay_scrolled(key);
         }
+    }
+
+    /// Pins the materialization window to a document edge independently of
+    /// reports of native animation positions, including older reports in flight.
+    pub fn prepare_key_window(&mut self, id: NodeId, end: bool, direct: bool) {
+        let Ok(key) = self.key(id) else { return };
+        let Some(scroll) = self.nodes[key as usize].scroll.as_mut() else {
+            return;
+        };
+        if scroll.key_window.is_none() {
+            self.key_windows.push(id);
+        }
+        scroll.key_window = Some(KeyWindow {
+            end,
+            direct,
+            origin: f32::NAN,
+        });
+        self.refresh_key_windows();
+    }
+
+    /// Releases a prepared window when user input or an app command takes
+    /// over. The last actual native offset is already available to culling.
+    pub fn cancel_key_window(&mut self, id: NodeId) {
+        let Ok(key) = self.key(id) else { return };
+        let node = &mut self.nodes[key as usize];
+        let Some(scroll) = &mut node.scroll else {
+            return;
+        };
+        if scroll.key_window.take().is_none() {
+            return;
+        }
+        self.key_windows.retain(|&view| view != id);
+        if let Some(list) = &mut node.list {
+            list.reported(
+                if scroll.horizontal {
+                    scroll.offset.0
+                } else {
+                    scroll.offset.1
+                },
+                list.issued,
+            );
+            list.dirty = true;
+        }
+        self.cull_moved(key);
+        self.dependents_dirty(key);
+    }
+
+    /// Re-resolves the symbolic target after a layout. The engine commits
+    /// newly exposed rows before handing the changed extent to the platform.
+    pub fn refresh_key_windows(&mut self) -> bool {
+        if self.key_windows.is_empty() {
+            return false;
+        }
+        let mut active = std::mem::take(&mut self.key_windows);
+        let mut changed = false;
+        active.retain(|&id| {
+            let Ok(key) = self.key(id) else { return false };
+            let node = &mut self.nodes[key as usize];
+            let bounds = parent_viewport::scroll_bounds(node);
+            let Some(scroll) = &mut node.scroll else {
+                return false;
+            };
+            let Some(window) = &mut scroll.key_window else {
+                return false;
+            };
+            let Some((min, max)) = bounds else {
+                return true;
+            };
+            let size = node.frame.size;
+            let viewport = if scroll.horizontal {
+                size.width.0
+            } else {
+                size.height.0
+            };
+            let origin = if !window.end {
+                min
+            } else if window.direct {
+                max
+            } else {
+                (max - viewport).max(min)
+            };
+            if window.origin == origin {
+                return true;
+            }
+            window.origin = origin;
+            if let Some(list) = &mut node.list {
+                list.reported(origin, list.issued);
+                list.dirty = true;
+            }
+            self.cull_moved(key);
+            self.dependents_dirty(key);
+            changed = true;
+            true
+        });
+        self.key_windows = active;
+        changed
     }
 
     /// The user moved scroll view `id` with scroll key move `key_move`, which
@@ -15051,6 +15167,15 @@ impl<M: TextEngine> Core<M> {
         relayout: bool,
         outer: Option<parent_viewport::OuterInput>,
     ) {
+        let scroller = outer.as_ref().map_or(key, |o| o.view);
+        let pair = self.nodes[scroller as usize]
+            .scroll
+            .as_ref()
+            .and_then(|s| s.key_window)
+            .is_some_and(|w| !w.direct);
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        list.dirty |= list.key_window != pair;
+        list.key_window = pair;
         let moved = match &outer {
             Some(o) => self.nodes[key as usize]
                 .list

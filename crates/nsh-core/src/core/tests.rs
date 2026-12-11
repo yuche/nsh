@@ -3690,6 +3690,40 @@ fn scroll_content_holds_its_trailing_padding_once() {
     assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 516.0)));
 }
 
+#[test]
+fn key_window_tracks_a_shrinking_edge_through_intermediate_native_reports() {
+    let mut c = padded_scroll(false, 1200., Vec::new());
+    c.commit();
+    let key = c.key(2).unwrap() as usize;
+    let bounds = |c: &Core<FakeEngine>| {
+        let node = &c.nodes[key];
+        let scroll = node.scroll.as_ref().unwrap();
+        (
+            scroll.mount_offset().1,
+            scroll.mount_sight(100., 236.).3,
+            super::parent_viewport::scroll_bounds(node).unwrap().1,
+        )
+    };
+    c.prepare_key_window(2, true, false);
+    let (origin, bottom, max) = bounds(&c);
+    assert_eq!((origin, bottom), (max - 236., max + 236.));
+    c.set_scroll_offset(2, point(px(0.), px(400.)), 1);
+    assert_eq!(bounds(&c).0, origin);
+    assert_eq!(c.nodes[key].scroll.as_ref().unwrap().offset.1, 400.);
+    apply(
+        &mut c,
+        vec![style_op(3, &[("height", StyleValue::Number(800.))])],
+    );
+    c.commit();
+    assert!(c.refresh_key_windows());
+    c.commit();
+    let (next, bottom, next_max) = bounds(&c);
+    assert!(next < origin);
+    assert_eq!((next, bottom), (next_max - 236., next_max + 236.));
+    c.cancel_key_window(2);
+    assert_eq!(bounds(&c).0, 400.);
+}
+
 /// So does a horizontal one's, along its width (its trailing padding the
 /// right one).
 #[test]
@@ -48207,6 +48241,27 @@ fn page_scrolls(batch: &MountBatch) -> Vec<(bool, f32)> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn page_keys_leave_the_animation_to_the_scrolling_parent() {
+    let mut c = core();
+    page(&mut c, 100., &[100]);
+    c.commit();
+    let mut next = 100;
+    let mut cells = Vec::new();
+    for (key, offset) in [
+        (crate::scroll::KeyMove::End, 3400.),
+        (crate::scroll::KeyMove::Start, 800.),
+    ] {
+        c.key_scrolled(2, key);
+        c.set_scroll_offset(2, point(px(0.), px(offset)), 0);
+        c.commit();
+        render_binds(&mut c, &mut next, &mut cells, 150.);
+        if let Some(batch) = c.commit() {
+            assert!(page_scrolls(&batch).iter().all(|(absolute, _)| !absolute));
+        }
+    }
 }
 
 #[test]

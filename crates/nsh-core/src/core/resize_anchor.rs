@@ -31,7 +31,7 @@ impl<M: TextEngine> Core<M> {
                     && !scroll.horizontal
                     && node.list.is_none()
                     && scroll.dependents.is_empty();
-                if !plain || offset <= 0.0 {
+                if !plain || offset <= 0.0 || scroll.key_window.is_some() {
                     return None;
                 }
                 let view = view as Key;

@@ -363,6 +363,8 @@ impl Motion {
 /// the refresh spinner ([`ScrollState::live`]).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Live {
+    landing: nsh_core::scroll::PendingLanding,
+    key_edge: nsh_core::scroll::KeyEdge,
     phase: Phase,
     /// The view's frame callback runs.
     ticking: bool,
@@ -1160,6 +1162,13 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
 /// (`onMomentumEnd` for a glide or a snap after a flick, as UIKit sends
 /// when a drag catches a glide).
 fn interrupt(surface: &Rc<Surface>, view: &NshView) {
+    let released = view.state_mut().scroll.as_mut().is_some_and(|s| {
+        s.live.key_edge = Default::default();
+        s.live.landing.cancel()
+    });
+    if released {
+        surface.control(|c| c.cancel_key_landing(view.state().id));
+    }
     settle(surface, view);
     let momentum = matches!(
         phase(view),
@@ -1846,12 +1855,18 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
     if let Some(pos) = sampled {
         moved_to(surface, view, pos);
     }
-    let (phase, p, (min, max), bounces) = {
+    let (phase, key_edge, p, (min, max), bounces) = {
         let state = view.state();
         let Some(s) = &state.scroll else {
             return Tick::Done;
         };
-        (s.live.phase, pos(s), limits(&state), s.behavior.bounces)
+        (
+            s.live.phase,
+            s.live.key_edge,
+            pos(s),
+            limits(&state),
+            s.behavior.bounces,
+        )
     };
     match phase {
         Phase::Animate {
@@ -1863,6 +1878,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             end,
         } => {
             let t = (now - start) / duration;
+            let to = key_edge.resolve(to.into(), min.into(), max.into()).into();
             moved_to(surface, view, from.lerp(to, ease_out(t)));
             if t >= 1.0 {
                 set_phase(view, Phase::Idle);
@@ -1971,6 +1987,13 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             emit(surface, view, EventKind::ScrollEnd);
         }
         // Nothing moves it: an offset past either end goes back.
+        Phase::Idle if key_edge.active() => {
+            moved_to(
+                surface,
+                view,
+                key_edge.resolve(p.into(), min.into(), max.into()).into(),
+            );
+        }
         Phase::Idle => {
             if let Some(to) = rest_at(p, (min, max)) {
                 moved_to(surface, view, to);
@@ -2537,24 +2560,59 @@ pub(crate) fn config(
 /// the next frame, once the rest of the batch (the `ScrollBy` that keeps
 /// the visible content in place) is applied.
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
-    let (past, zooms) = {
+    let (past, zooms, corrected) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
+        let edge_changed = s.content != (size.width.0, size.height.0) && s.live.key_edge.active();
         s.content = (size.width.0, size.height.0);
         let (p, zooms) = (pos(s), s.behavior.zooms());
+        let axis = s.horizontal;
         let (min, max) = limits(&state);
+        let viewport = viewport(&state, axis);
+        let s = state.scroll.as_mut().expect("scroll");
+        let corrected = s
+            .live
+            .landing
+            .applied()
+            .filter(|_| edge_changed)
+            .and_then(|landing| {
+                let (Points(stage), Points(edge)) = landing.offsets(
+                    Points(min.along(axis)),
+                    Points(max.along(axis)),
+                    Points(viewport),
+                );
+                match &mut s.live.phase {
+                    Phase::Animate {
+                        from,
+                        to,
+                        start,
+                        duration,
+                        ..
+                    } => {
+                        *from = from.with(axis, stage);
+                        *to = to.with(axis, edge);
+                        Some(from.lerp(*to, ease_out((now() - *start) / *duration)))
+                    }
+                    Phase::Idle => Some(p.with(axis, edge)),
+                    _ => None,
+                }
+            });
         (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
+            edge_changed || p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
             zooms,
+            corrected,
         )
     };
     if zooms {
         // Centered content moves with its size.
         apply_offset(surface, view);
     }
-    if past {
+    if let Some(at) = corrected {
+        moved_to(surface, view, at);
+        report(surface, view);
+    } else if past {
         ensure_ticking(surface, view);
     }
     update_overlays(view);
@@ -2580,6 +2638,11 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
             Offset::new(dx, dy)
         } else {
             Offset::default().with(s.horizontal, if s.horizontal { dx } else { dy })
+        };
+        let d = if s.live.landing.applied().is_some() {
+            d.with(s.horizontal, 0.)
+        } else {
+            d
         };
         // A gesture or animation in flight moves along.
         s.live.phase = match s.live.phase {
@@ -2807,7 +2870,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         let center = center.map(|c| Offset::new(c.x.0, c.y.0));
         return zoom_to(surface, view, scale, center, animated);
     }
-    let (target, animated) = {
+    let (target, animated, edge) = {
         let mut state = view.state_mut();
         let lims = limits(&state);
         let Some(s) = state.scroll.as_mut() else {
@@ -2837,9 +2900,19 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         };
         s.applied = s.applied.wrapping_add(1);
         s.live.report = true;
-        (clamp(target, lims), animated)
+        let target = clamp(target, lims);
+        (
+            target,
+            animated,
+            s.live
+                .key_edge
+                .after_command(target.into(), lims.0.into(), lims.1.into()),
+        )
     };
     interrupt(surface, view);
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.key_edge = edge;
+    }
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
     } else {
@@ -3636,7 +3709,7 @@ pub(crate) fn key_scroll(
         ),
     );
     interrupt(surface, &view);
-    animate_to(surface, &view, to, KEY_ANIMATION, false, true);
+
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it.
     let id = view.state().id;
@@ -3646,8 +3719,74 @@ pub(crate) fn key_scroll(
         KeyMove::Start => nsh_core::scroll::KeyMove::Start,
         KeyMove::End => nsh_core::scroll::KeyMove::End,
     };
+    let landing = view.state_mut().scroll.as_mut().and_then(|s| {
+        if s.zoom != 1.0 || axis != s.horizontal {
+            return None;
+        }
+        let distance = (to.along(axis) - pos(s).along(axis)).abs();
+        s.live
+            .landing
+            .begin(m, Points(distance), Points(viewport), now())
+    });
+    if let Some(mut landing) = landing {
+        landing.direct = surface.environment.get().reduce_motion;
+        let mut requested = false;
+        surface.control(|c| {
+            c.prepare_key_landing(id, landing);
+            requested = true;
+        });
+        if requested {
+            return true;
+        }
+    }
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.key_edge = nsh_core::scroll::KeyEdge::from_key(m, axis);
+    }
+    animate_to(surface, &view, to, KEY_ANIMATION, false, true);
     surface.control(|c| c.key_scrolled(id, m));
     true
+}
+
+/// Moves to the prepared rows before the Core Animation transaction closes.
+pub(crate) fn finish_key_landing(
+    surface: &Rc<Surface>,
+    id: nsh_core::NodeId,
+    landing: nsh_core::scroll::KeyLanding,
+) {
+    let Some(view) = surface.mounter.borrow().views.get(&id).cloned() else {
+        return;
+    };
+    let offsets = {
+        let mut state = view.state_mut();
+        let (min, max) = limits(&state);
+        let Some(s) = state.scroll.as_mut() else {
+            return;
+        };
+        let axis = s.horizontal;
+        let at = pos(s);
+        if s.live.landing.take(landing) {
+            let key = if landing.end {
+                nsh_core::scroll::KeyMove::End
+            } else {
+                nsh_core::scroll::KeyMove::Start
+            };
+            s.live.key_edge = nsh_core::scroll::KeyEdge::from_key(key, axis);
+            let (Points(stage), Points(edge)) = landing.offsets(
+                Points(min.along(axis)),
+                Points(max.along(axis)),
+                Points(viewport(&state, axis)),
+            );
+            Some((at.with(axis, stage), at.with(axis, edge)))
+        } else {
+            s.live.report = true;
+            None
+        }
+    };
+    if let Some((stage, edge)) = offsets {
+        moved_to(surface, &view, stage);
+        animate_to(surface, &view, edge, landing.remaining(now()), false, true);
+    }
+    report(surface, &view);
 }
 
 /// The innermost scroll view from `view` outwards that a key moving by

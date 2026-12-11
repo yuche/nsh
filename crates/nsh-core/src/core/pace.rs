@@ -286,10 +286,20 @@ impl<M: TextEngine> Core<M> {
                 let inf = f32::INFINITY;
                 let view = if list.horizontal {
                     ox = list.offset;
-                    (list.offset, -inf, list.offset + w, inf)
+                    (
+                        list.offset,
+                        -inf,
+                        list.offset + if list.key_window { 2. * w } else { w },
+                        inf,
+                    )
                 } else {
                     oy = list.offset;
-                    (-inf, list.offset, inf, list.offset + h)
+                    (
+                        -inf,
+                        list.offset,
+                        inf,
+                        list.offset + if list.key_window { 2. * h } else { h },
+                    )
                 };
                 far = far.max(gap(r, view));
             } else if n.kind == Kind::Scroll {
@@ -299,12 +309,8 @@ impl<M: TextEngine> Core<M> {
                 if scroll.behavior.zooms() {
                     return far;
                 }
-                (ox, oy) = scroll.offset;
-                // Where the scroll goes in its next frames shows as soon.
-                let sight =
-                    scroll
-                        .lead(w, h, super::cull::SIGHT_STEPS)
-                        .widen((ox, oy, ox + w, oy + h));
+                (ox, oy) = scroll.mount_offset();
+                let sight = scroll.mount_sight(w, h);
                 far = far.max(gap(r, sight));
             }
             let (dx, dy) = (f.origin.x.0 - ox, f.origin.y.0 - oy);

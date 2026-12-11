@@ -779,7 +779,7 @@ pub(super) struct ListState {
     measured_scroll: f32,
     /// Scrolls issued to the platform (`ScrollBy` items and `ScrollTo`
     /// commands); platforms count the ones they applied.
-    issued: u32,
+    pub(super) issued: u32,
     /// Issued scrolls by number, oldest first, until a report shows them
     /// applied.
     pending: Vec<(u32, PendingScroll)>,
@@ -792,6 +792,8 @@ pub(super) struct ListState {
     /// Binds of overscan cells wait for the engine's budget
     /// ([`Self::take_paced`]); the rest bind with the window.
     pub(super) paced: bool,
+    /// Bind the two screens of a keyboard landing before either is shown.
+    pub(super) key_window: bool,
     /// The scroll step the platform reported last, in natural coordinates
     /// (its sign is the scroll direction), or a longer recent one in the
     /// same direction, decayed ([`LEAD_DECAY`]). The core's own moves
@@ -886,6 +888,7 @@ impl ListState {
             moved: Vec::new(),
             items_changed: false,
             paced: false,
+            key_window: false,
             lead: 0.0,
             splice_anchor: 0.0,
             kept_item: None,
@@ -2829,6 +2832,13 @@ impl ListState {
     /// time the rows bound now do). A step longer than the viewport is a
     /// jump: only the viewport.
     fn urgent_span(&self, at: f32) -> (f32, f32) {
+        if self.key_window {
+            return if self.inverted {
+                (at - self.viewport, at + self.viewport)
+            } else {
+                (at, at + 2.0 * self.viewport)
+            };
+        }
         let step = self.lead.abs();
         let ahead = if step <= self.viewport {
             (URGENT_STEPS * step).min(self.viewport * OVERSCAN)
@@ -4434,6 +4444,19 @@ mod tests {
         l.set_columns(9);
         l.set_columns(5);
         assert_eq!(l.offset, 0.0);
+    }
+
+    #[test]
+    fn key_landing_binds_two_viewports_without_changing_the_scroll_range() {
+        let mut l = list(1000, 50.0, 400.0);
+        l.paced = true;
+        l.key_window = true;
+        let limits = l.offset_limits();
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        let rows: Vec<_> = binds.into_iter().map(|(_, i)| i).collect();
+        assert_eq!(rows, (0..16).collect::<Vec<_>>());
+        assert_eq!(l.offset_limits(), limits);
     }
 
     #[test]

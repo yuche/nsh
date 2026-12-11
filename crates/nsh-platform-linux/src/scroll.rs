@@ -76,6 +76,21 @@ impl ScrollHost for Host<'_> {
         self.surface.control(|c| c.scroll(id, offset, applied));
     }
 
+    fn prepare_key_landing(&self, mut landing: shared::KeyLanding) -> bool {
+        landing.direct = self.surface.environment.get().reduce_motion;
+        let mut requested = false;
+        self.surface.control(|c| {
+            c.prepare_key_landing(self.view.id(), landing);
+            requested = true;
+        });
+        requested
+    }
+
+    fn cancel_key_landing(&self) {
+        self.surface
+            .control(|c| c.cancel_key_landing(self.view.id()));
+    }
+
     fn key_scrolled(&self, key_move: KeyMove) {
         let id = self.view.id();
         self.surface.control(|c| c.key_scrolled(id, key_move));
@@ -698,6 +713,18 @@ fn key_pressed(
     };
     shared::key_scroll(&Host::new(surface, &view), m, false);
     true
+}
+
+/// Finishes a key inside the transaction that applied its row mounts.
+pub(crate) fn finish_key_landing(
+    surface: &Rc<Surface>,
+    id: nsh_core::NodeId,
+    landing: shared::KeyLanding,
+) {
+    let view = surface.mounter.borrow().views.get(&id).cloned();
+    if let Some(view) = view {
+        shared::finish_key_landing(&Host::new(surface, &view), landing);
+    }
 }
 
 /// Whether `widget` belongs to a hosted widget (a web view, a video's

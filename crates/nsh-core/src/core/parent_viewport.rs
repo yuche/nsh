@@ -168,6 +168,9 @@ fn spacer_style(horizontal: bool, len: f32) -> taffy::Style {
 /// this commit. What shows meanwhile is `Core::content_offset`'s.
 fn scroll_offset(node: &super::Node) -> f32 {
     let scroll = node.scroll.as_ref().expect("scroll");
+    if let Some(w) = scroll.key_window.filter(|w| w.origin.is_finite()) {
+        return w.origin;
+    }
     let reported = if scroll.horizontal {
         scroll.offset.0
     } else {
@@ -589,6 +592,16 @@ impl<M: TextEngine> Core<M> {
     /// not), then by `by`: summed with the other asks of the commit and
     /// sent at its end. The view's lists follow at once.
     pub(super) fn ask_outer(&mut self, view: Key, to: Option<(f32, bool)>, by: f32) {
+        // A measured row delta keeps an ordinary reading anchor. During an
+        // edge key the edge itself is the anchor, recalculated after layout.
+        if to.is_none()
+            && self.nodes[view as usize]
+                .scroll
+                .as_ref()
+                .is_some_and(|s| s.key_window.is_some())
+        {
+            return;
+        }
         let node = &mut self.nodes[view as usize];
         let Some(scroll) = node.scroll.as_mut() else {
             // A root view: nothing scrolls.

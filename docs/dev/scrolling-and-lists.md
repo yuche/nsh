@@ -188,6 +188,11 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   an inverted one (whose End shows its first items) keep the platform's move alone. The platform reports every scroll
   key's move, not End alone: Windows, Linux and GPUI from the shared `scroll::key_scroll` (`ScrollHost::key_scrolled`),
   macOS and the web where they start their own key animation.
+- **Distant Home and End on GTK and AppKit**: when the destination is more than two viewports away, the host
+  asks the engine to bind the destination rows while the current frame stays visible. One mount batch publishes
+  those rows and starts the final viewport of motion. The original key press sets the animation deadline.
+  Reduced motion lands directly. The destination tracks changes in measured extent until another scroll takes
+  over. This also applies to lists using the surrounding scroll view as their viewport.
 - **Reading position** (`ListRef.measureScrollPosition()`, `ElementRef::measure_scroll_position`): answered by
   the core at the commit, as `measure()` is, from the list's own row positions (`ListState::scroll_position`,
   `Core::list_scroll_position`): the row the viewport starts in and how far into it, so an app keeps a reading

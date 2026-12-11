@@ -195,6 +195,8 @@ enum Phase {
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct Live {
+    key_edge: KeyEdge,
+    landing: PendingLanding,
     phase: Phase,
     /// The view's frame callback runs.
     ticking: bool,
@@ -309,6 +311,13 @@ pub trait ScrollHost {
     fn key_scrolled(&self, key_move: KeyMove) {
         let _ = key_move;
     }
+    /// Submits a long key move for measurement before its first native frame.
+    /// A host without atomic landing batches keeps its usual animation.
+    fn prepare_key_landing(&self, _landing: KeyLanding) -> bool {
+        false
+    }
+    /// Releases a previously requested engine-side landing window.
+    fn cancel_key_landing(&self) {}
     /// The offset or the zoom changed (`offset` is the one reported): the
     /// children move, the sticky cells pin to it, native scroll values
     /// follow.
@@ -1047,6 +1056,13 @@ fn emit(host: &impl ScrollHost, kind: EventKind) {
 /// Ends a glide or a snap a new input interrupts (`onMomentumEnd`,
 /// as UIKit sends when a drag catches a glide).
 fn interrupt(host: &impl ScrollHost) {
+    if host.scroll_mut(|s, _| {
+        s.live.key_edge = KeyEdge::default();
+        s.live.landing.cancel()
+    }) == Some(true)
+    {
+        host.cancel_key_landing();
+    }
     let momentum = matches!(
         phase(host),
         Phase::Glide { .. } | Phase::Animate { momentum: true, .. }
@@ -1427,9 +1443,15 @@ pub fn cancel_input(host: &impl ScrollHost) {
 }
 
 fn tick(host: &impl ScrollHost, now: f64) -> Left {
-    let Some((phase, pos, rate, (min, max))) =
-        host.scroll(|s, size| (s.live.phase, s.pos(), rate(&s.behavior), s.range(size)))
-    else {
+    let Some((phase, key_edge, pos, rate, (min, max))) = host.scroll(|s, size| {
+        (
+            s.live.phase,
+            s.live.key_edge,
+            s.pos(),
+            rate(&s.behavior),
+            s.range(size),
+        )
+    }) else {
         return Left::Done;
     };
     match phase {
@@ -1469,6 +1491,7 @@ fn tick(host: &impl ScrollHost, now: f64) -> Left {
             end,
         } => {
             let t = (now - start) / duration;
+            let to = key_edge.resolve(to.into(), min.into(), max.into()).into();
             moved_to(host, from.lerp(to, ease_out(t)));
             if t >= 1.0 {
                 set_phase(host, Phase::Idle);
@@ -1527,6 +1550,12 @@ fn tick(host: &impl ScrollHost, now: f64) -> Left {
                 0.0
             };
             release(host, Offset::default(), v);
+        }
+        Phase::Idle if key_edge.active() => {
+            moved_to(
+                host,
+                key_edge.resolve(pos.into(), min.into(), max.into()).into(),
+            );
         }
         Phase::Idle
             if pos.x < min.x - 0.5
@@ -1627,14 +1656,51 @@ pub fn config(
 
 /// `ScrollContent`. Content that shrank below the offset pulls it back on
 /// the next frame, once the rest of the batch (the `ScrollBy` that keeps
-/// the visible content in place) is applied.
+/// the visible content in place) is applied. After a document-edge key has
+/// landed, the measured edge owns that axis for the whole mount batch.
 pub fn content(host: &impl ScrollHost, content: Size<Points>) {
-    let Some((past, zooms)) = host.scroll_mut(|s, size| {
+    let Some((past, zooms, landing)) = host.scroll_mut(|s, size| {
+        let edge_changed = s.content != content && s.live.key_edge.active();
         s.content = content;
         let (p, (min, max)) = (s.pos(), s.range(size));
+        let landing = if !edge_changed {
+            None
+        } else if let Some(key) = s.live.landing.applied() {
+            let axis = s.horizontal;
+            let (Points(stage), Points(edge)) = key.offsets(
+                Points(min.along(axis)),
+                Points(max.along(axis)),
+                Points(s.viewport(size)),
+            );
+            match &mut s.live.phase {
+                Phase::Animate {
+                    from,
+                    to,
+                    start,
+                    duration,
+                    ..
+                } => {
+                    *from = from.with(axis, stage);
+                    *to = to.with(axis, edge);
+                    Some(from.lerp(*to, ease_out((host.now() - *start) / *duration)))
+                }
+                Phase::Idle => Some(p.with(axis, edge)),
+                _ => None,
+            }
+        } else if matches!(s.live.phase, Phase::Idle) {
+            Some(Offset::from(s.live.key_edge.resolve(
+                p.into(),
+                min.into(),
+                max.into(),
+            )))
+        } else {
+            None
+        };
+        let landing = landing.filter(|next| *next != p);
         (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
+            edge_changed || p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
             s.zooms(),
+            landing,
         )
     }) else {
         return;
@@ -1643,7 +1709,10 @@ pub fn content(host: &impl ScrollHost, content: Size<Points>) {
         // Centered content moves with its size.
         host.relayout();
     }
-    if past {
+    if let Some(landing) = landing {
+        moved_to(host, landing);
+        report(host);
+    } else if past {
         ensure_ticking(host);
     }
     host.redraw();
@@ -1653,7 +1722,7 @@ pub fn content(host: &impl ScrollHost, content: Size<Points>) {
 /// the viewport changed size); not clamped, the core knows its content.
 pub fn scroll_by(host: &impl ScrollHost, delta: Point<Points>) {
     let (dx, dy) = (delta.x.0, delta.y.0);
-    let Some((pos, d)) = host.scroll_mut(|s, _| {
+    let Some(to) = host.scroll_mut(|s, size| {
         s.applied = s.applied.wrapping_add(1);
         // The off axis would only push the content out of the viewport
         // (zoomed content moves along both).
@@ -1662,14 +1731,33 @@ pub fn scroll_by(host: &impl ScrollHost, delta: Point<Points>) {
         } else {
             Offset::default().with(s.horizontal, if s.horizontal { dx } else { dy })
         };
+        let d = if s.live.landing.applied().is_some() {
+            d.with(s.horizontal, 0.)
+        } else {
+            d
+        };
         s.live.phase = shifted(s.live.phase, d);
         s.live.report = true;
-        (s.pos(), d)
+        if d == Offset::default() {
+            return None;
+        }
+        let to = s.pos() + d;
+        if matches!(s.live.phase, Phase::Idle) && s.live.key_edge.active() {
+            let (min, max) = s.range(size);
+            Some(
+                s.live
+                    .key_edge
+                    .resolve(to.into(), min.into(), max.into())
+                    .into(),
+            )
+        } else {
+            Some(to)
+        }
     }) else {
         return;
     };
-    if d != Offset::default() {
-        moved_to(host, pos + d);
+    if let Some(to) = to {
+        moved_to(host, to);
     }
     report(host);
 }
@@ -1771,7 +1859,7 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
         let center = center.map(|c| Offset::new(c.x.0, c.y.0));
         return zoom_to(host, scale, center, animated);
     }
-    let Some(Some((target, animated))) = host.scroll_mut(|s, size| {
+    let Some(Some((target, animated, edge))) = host.scroll_mut(|s, size| {
         let range = s.range(size);
         let inset = s.behavior.content_inset;
         let (target, animated) = match *command {
@@ -1798,11 +1886,19 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
         };
         s.applied = s.applied.wrapping_add(1);
         s.live.report = true;
-        Some((target.clamp(range), animated))
+        let target = target.clamp(range);
+        Some((
+            target,
+            animated,
+            s.live
+                .key_edge
+                .after_command(target.into(), range.0.into(), range.1.into()),
+        ))
     }) else {
         return;
     };
     interrupt(host);
+    host.scroll_mut(|s, _| s.live.key_edge = edge);
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
@@ -2228,6 +2324,9 @@ pub fn wheel_line(
 }
 
 fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
+    if host.scroll_mut(|s, _| s.live.landing.cancel()) == Some(true) {
+        host.cancel_key_landing();
+    }
     let (dx, dy) = (delta.x.0, delta.y.0);
     if !enabled(host) {
         return;
@@ -2433,6 +2532,56 @@ impl KeyMove {
     }
 }
 
+/// A Home or End destination kept in the scroll view while its content changes.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub struct KeyEdge(Option<(bool, bool)>);
+
+impl KeyEdge {
+    /// The absolute edge requested on this axis. Relative key moves clear it.
+    pub fn from_key(key: KeyMove, horizontal: bool) -> Self {
+        Self(match key {
+            KeyMove::Start => Some((horizontal, false)),
+            KeyMove::End => Some((horizontal, true)),
+            _ => None,
+        })
+    }
+
+    /// Resolve a retained edge against the current limits, keeping the other axis.
+    pub fn resolve(
+        self,
+        mut at: Point<Points>,
+        min: Point<Points>,
+        max: Point<Points>,
+    ) -> Point<Points> {
+        if let Some((horizontal, end)) = self.0 {
+            let target = if end { max } else { min };
+            if horizontal {
+                at.x = target.x;
+            } else {
+                at.y = target.y;
+            }
+        }
+        at
+    }
+
+    /// Whether a later extent change can change the requested offset.
+    pub fn active(self) -> bool {
+        self.0.is_some()
+    }
+
+    /// A programmatic scroll to another position supersedes the user's key;
+    /// a correction to the very same edge keeps following it.
+    pub fn after_command(self, at: Point<Points>, min: Point<Points>, max: Point<Points>) -> Self {
+        let to = self.resolve(at, min, max);
+        if (at.x.0 - to.x.0).abs() <= 1. && (at.y.0 - to.y.0).abs() <= 1. {
+            self
+        } else {
+            Self::default()
+        }
+    }
+}
+
 /// What the key of Windows virtual key code `vk` scrolls (the codes the
 /// Windows and GPUI backends' keys carry): whether along the horizontal
 /// axis, and how. `ctrl` held leaves only Ctrl+Home / Ctrl+End, which go
@@ -2481,6 +2630,133 @@ fn key_target(m: KeyMove, base: f32, viewport: f32, min: f32, max: f32) -> f32 {
     .clamp(min, max)
 }
 
+/// An edge key waiting for its measured viewport. The native monotonic clock
+/// covers both preparation and motion so engine work uses the same deadline.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct KeyLanding {
+    generation: u64,
+    started: f64,
+    /// The requested edge is End.
+    pub end: bool,
+    /// The operating system requested reduced motion.
+    pub direct: bool,
+}
+
+impl KeyLanding {
+    /// Duration remaining for the last viewport, in milliseconds.
+    pub fn remaining(self, now: f64) -> f64 {
+        if self.direct {
+            0.0
+        } else {
+            (150.0 - (now - self.started)).clamp(0.0, 150.0)
+        }
+    }
+
+    /// Staging offset and final offset in the platform's scroll coordinates.
+    pub fn offsets(self, min: Points, max: Points, viewport: Points) -> (Points, Points) {
+        let (min, max, viewport) = (min.0, max.0, viewport.0);
+        let max = max.max(min);
+        let edge = if self.end { max } else { min };
+        let stage = if self.direct {
+            edge
+        } else if self.end {
+            (edge - viewport).max(min)
+        } else {
+            (edge + viewport).min(max)
+        };
+        (Points(stage), Points(edge))
+    }
+}
+
+/// Tracks a single native view's pending key so a later gesture wins over
+/// a batch already on its way to the UI thread.
+#[derive(Debug, Default, Clone, Copy)]
+#[non_exhaustive]
+pub struct PendingLanding {
+    applied: Option<KeyLanding>,
+    generation: u64,
+    pending: bool,
+}
+
+impl PendingLanding {
+    /// Starts a prepared move only for edge keys more than two screens away.
+    pub fn begin(
+        &mut self,
+        key: KeyMove,
+        distance: Points,
+        viewport: Points,
+        now: f64,
+    ) -> Option<KeyLanding> {
+        if viewport.0 <= 0.0 || distance.0 <= 2.0 * viewport.0 {
+            return None;
+        }
+        let end = match key {
+            KeyMove::Start => false,
+            KeyMove::End => true,
+            _ => return None,
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+        Some(KeyLanding {
+            generation: self.generation,
+            started: now,
+            end,
+            direct: false,
+        })
+    }
+
+    /// Later input supersedes the request.
+    pub fn cancel(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.pending);
+        self.applied.take().is_some() || pending
+    }
+
+    /// The edge whose two measured viewports the engine keeps mounted.
+    pub fn applied(&self) -> Option<KeyLanding> {
+        self.applied
+    }
+
+    /// Accepts only the current generation, once.
+    pub fn take(&mut self, request: KeyLanding) -> bool {
+        if self.generation == request.generation && std::mem::take(&mut self.pending) {
+            self.applied = Some(request);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Applies a prepared key in the same native transaction as its mounted rows.
+pub fn finish_key_landing(host: &impl ScrollHost, landing: KeyLanding) {
+    let Some(Some((stage, edge))) = host.scroll_mut(|s, size| {
+        if !s.live.landing.take(landing) {
+            return None;
+        }
+        let (min, max) = s.limits(size);
+        let (Points(stage), Points(edge)) =
+            landing.offsets(Points(min), Points(max), Points(s.viewport(size)));
+        let key = if landing.end {
+            KeyMove::End
+        } else {
+            KeyMove::Start
+        };
+        s.live.key_edge = KeyEdge::from_key(key, s.horizontal);
+        Some((s.pos().with(s.horizontal, stage), edge))
+    }) else {
+        // Core projected the landing window. Restore the actual viewport if
+        // the user interrupted it while the batch was in flight.
+        if let Some((offset, applied)) = host.scroll(|s, size| (s.reported(size), s.applied)) {
+            host.report(offset, applied);
+        }
+        return;
+    };
+    moved_to(host, stage);
+    animate_along(host, edge, landing.remaining(host.now()), false, true);
+    report(host);
+}
+
 /// Scrolls the view by the key move `m`, animated; a repeat continues
 /// from where the running scroll goes. With `flip`, a move by points goes
 /// the other way in a mirrored view (Left and Right follow what they show
@@ -2499,6 +2775,25 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
     };
     let to = key_target(moved, base, viewport, min, max);
     interrupt(host);
+    let now = host.now();
+    let request = host
+        .scroll_mut(|s, _| {
+            if s.zoom != 1.0 {
+                return None;
+            }
+            let distance = (to - s.offset()).abs();
+            s.live
+                .landing
+                .begin(m, Points(distance), Points(viewport), now)
+        })
+        .flatten();
+    if let Some(landing) = request {
+        if host.prepare_key_landing(landing) {
+            return;
+        }
+        host.scroll_mut(|s, _| s.live.landing.cancel());
+    }
+    host.scroll_mut(|s, _| s.live.key_edge = KeyEdge::from_key(m, s.horizontal));
     animate_along(host, to, KEY_ANIMATION, false, true);
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it. The key's own move,
@@ -3308,6 +3603,8 @@ mod tests {
         reports: std::cell::RefCell<Vec<String>>,
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
+        prepares: std::cell::Cell<bool>,
+        request: std::cell::Cell<Option<KeyLanding>>,
         events: std::cell::RefCell<Vec<EventKind>>,
         settles: std::cell::Cell<u32>,
     }
@@ -3324,6 +3621,8 @@ mod tests {
                 wakes: Default::default(),
                 reports: Default::default(),
                 key_moves: Default::default(),
+                prepares: Default::default(),
+                request: Default::default(),
                 events: Default::default(),
                 settles: std::cell::Cell::new(0),
             }
@@ -3363,6 +3662,12 @@ mod tests {
         }
         fn settled(&self) {
             self.settles.set(self.settles.get() + 1);
+        }
+        fn prepare_key_landing(&self, landing: KeyLanding) -> bool {
+            if self.prepares.get() {
+                self.request.set(Some(landing));
+            }
+            self.prepares.get()
         }
         fn moved(&self, _: Point<Points>) {}
         fn pulled(&self, _: Points) {}
@@ -3555,6 +3860,126 @@ mod tests {
         let now = place(&host);
         assert!((now - (grabbed + 10.0)).abs() < 0.5, "{grabbed} -> {now}");
         thumb_end(&host);
+    }
+
+    #[test]
+    fn key_landing_waits_for_mount_and_uses_the_measured_edge_and_original_deadline() {
+        let host = TestHost::new(scroll_state((300., 20_000.), false));
+        host.prepares.set(true);
+        key_scroll(&host, KeyMove::End, false);
+        host.tick(20.);
+        assert_eq!(host.state.borrow().y, Points::ZERO);
+        content(&host, sz(300., 21_000.));
+        finish_key_landing(&host, host.request.take().unwrap());
+        assert_eq!(host.state.borrow().y, Points(20_000.));
+        host.tick(100.);
+        assert!(host.state.borrow().y.0 > 20_000.);
+        host.tick(151.);
+        assert_eq!(host.state.borrow().y, Points(20_500.));
+        key_scroll(&host, KeyMove::Start, false);
+        let mut request = host.request.take().unwrap();
+        request.direct = true;
+        finish_key_landing(&host, request);
+        assert_eq!(host.state.borrow().y, Points::ZERO);
+        host.tick(310.);
+        assert_eq!(host.state.borrow().y, Points::ZERO);
+    }
+
+    #[test]
+    fn measured_extent_rebases_both_ends_of_the_final_screen_in_the_same_batch() {
+        let host = TestHost::new(scroll_state((300., 20_000.), false));
+        host.prepares.set(true);
+        key_scroll(&host, KeyMove::End, false);
+        host.tick(20.);
+        finish_key_landing(&host, host.request.take().unwrap());
+        host.tick(60.);
+        content(&host, sz(300., 12_000.));
+        let during = host.state.borrow().y.0;
+        assert!((11_000.0..=11_500.0).contains(&during));
+        scroll_by(&host, pt(0., -1700.));
+        assert_eq!(host.state.borrow().y.0, during);
+        host.tick(90.);
+        assert!((during..=11_500.0).contains(&host.state.borrow().y.0));
+        host.tick(151.);
+        assert_eq!(host.state.borrow().y.0, 11_500.);
+        content(&host, sz(300., 10_000.));
+        assert_eq!(host.state.borrow().y.0, 9500.);
+    }
+
+    #[test]
+    fn key_landing_is_cancelled_by_a_wheel_and_short_moves_keep_their_animation() {
+        let host = TestHost::new(scroll_state((300., 20_000.), false));
+        host.prepares.set(true);
+        key_scroll(&host, KeyMove::End, false);
+        let stale = host.request.take().unwrap();
+        wheel(&host, pt(0., 30.));
+        let before = host.state.borrow().y;
+        finish_key_landing(&host, stale);
+        assert_eq!(host.state.borrow().y, before);
+        let short = TestHost::new(scroll_state((300., 1000.), false));
+        short.prepares.set(true);
+        key_scroll(&short, KeyMove::End, false);
+        assert!(short.request.get().is_none());
+        short.tick(100.);
+        let midway = short.state.borrow().y.0;
+        assert!(midway > 0. && midway < 500.);
+        short.tick(201.);
+        assert_eq!(short.state.borrow().y, Points(500.));
+    }
+
+    #[test]
+    fn document_edge_follows_growth_during_motion_and_after_arrival() {
+        let host = TestHost::new(scroll_state((300., 2000.), false));
+        key_scroll(&host, KeyMove::End, false);
+        host.tick(50.);
+        content(&host, sz(300., 10_000.));
+        host.tick(210.);
+        assert_eq!(host.state.borrow().y, Points(9500.));
+        content(&host, sz(300., 14_000.));
+        host.tick(240.);
+        assert_eq!(host.state.borrow().y, Points(13_500.));
+        key_scroll(&host, KeyMove::Start, false);
+        content(&host, sz(300., 15_000.));
+        host.tick(500.);
+        assert_eq!(host.state.borrow().y, Points::ZERO);
+        assert_eq!(host.state.borrow().x, Points::ZERO);
+    }
+
+    #[test]
+    fn measured_edge_and_anchor_delta_land_in_the_same_batch() {
+        for delta_first in [false, true] {
+            let host = TestHost::new(scroll_state((300., 2000.), false));
+            key_scroll(&host, KeyMove::End, false);
+            host.tick(210.);
+            let delta = pt(0., 15.);
+            if delta_first {
+                scroll_by(&host, delta);
+            }
+            content(&host, sz(300., 1972.));
+            if !delta_first {
+                scroll_by(&host, delta);
+            }
+            assert_eq!(host.state.borrow().y, Points(1472.));
+            assert_eq!(host.state.borrow().applied, 1);
+            host.tick(240.);
+            assert_eq!(host.state.borrow().y, Points(1472.));
+        }
+    }
+
+    #[test]
+    fn document_edge_releases_when_the_user_scrolls_away() {
+        let host = TestHost::new(scroll_state((300., 2000.), false));
+        key_scroll(&host, KeyMove::End, false);
+        host.tick(220.);
+        assert_eq!(host.state.borrow().y, Points(1500.));
+        drag_begin(&host);
+        drag_move(&host, pt(0., -100.));
+        let away = host.state.borrow().y;
+        assert_ne!(away, Points(1500.));
+        content(&host, sz(300., 10_000.));
+        host.tick(300.);
+        assert_eq!(host.state.borrow().y, away);
+        assert!(!host.state.borrow().live.key_edge.active());
     }
 
     #[test]

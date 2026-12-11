@@ -957,6 +957,17 @@ pub trait MountSink: Send + 'static {
     /// Called once per commit, in order.
     fn submit(&self, batch: MountBatch);
 
+    /// Applies the prepared viewport and the native key move together. Hosts
+    /// that issue a landing request override this method.
+    fn submit_key_landing(
+        &self,
+        batch: MountBatch,
+        _id: NodeId,
+        _landing: nsh_core::scroll::KeyLanding,
+    ) {
+        self.submit(batch);
+    }
+
     /// Include the settled logical in-flow content height with mount batches.
     fn needs_content_height(&self) -> bool {
         false
@@ -1871,6 +1882,8 @@ enum Message {
     Event(NodeId, EventKind, EventPayload),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
+    PrepareKeyLanding(NodeId, nsh_core::scroll::KeyLanding),
+    CancelKeyLanding(NodeId),
     Kept(Vec<NodeId>),
     ContentCulling(bool),
     InputScroll(NodeId, Point<Points>, Size<Points>, Size<Points>),
@@ -2109,6 +2122,17 @@ impl EngineControl {
     /// engine frame.
     pub fn scroll(&self, id: NodeId, offset: Point<Points>, applied: u32) {
         let _ = self.tx.send(Message::Scroll(id, offset, applied));
+    }
+
+    /// Prepares the measured destination while the platform retains its current
+    /// frame. The sink receives the move with the rows it must show.
+    pub fn prepare_key_landing(&self, id: NodeId, landing: nsh_core::scroll::KeyLanding) {
+        let _ = self.tx.send(Message::PrepareKeyLanding(id, landing));
+    }
+
+    /// Releases the engine-side edge projection before reporting new input.
+    pub fn cancel_key_landing(&self, id: NodeId) {
+        let _ = self.tx.send(Message::CancelKeyLanding(id));
     }
 
     /// Reports that a scroll key moved scroll view `id` by `key_move`. Sent
@@ -3472,7 +3496,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
+            if let Message::Advance(..)
+            | Message::Flush(..)
+            | Message::HoldClock(..)
+            | Message::PrepareKeyLanding(..) = message
+            {
                 moves.push(message);
             } else if !handle(script, state, message) {
                 return None;
@@ -3596,6 +3624,22 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
+            Message::PrepareKeyLanding(id, landing) => {
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state
+                    .core
+                    .key_scrolled(id, nsh_core::scroll::KeyMove::Start);
+                self.state
+                    .core
+                    .prepare_key_window(id, landing.end, landing.direct);
+                self.state.frame_turn = true;
+                let batch = self.state.commit(script).unwrap_or_default();
+                if !self.quitting {
+                    self.sink.submit_key_landing(batch, id, landing);
+                }
+                true
+            }
             Message::ShaderPipelineRefused(id, revision)
             | Message::ShaderFirstFrame(id, revision) => {
                 let ready = matches!(message, Message::ShaderFirstFrame(..));
@@ -5153,7 +5197,9 @@ impl<M: TextEngine> State<M> {
             // in the next round, once JS has handled them, and shows in this
             // batch.
             let answers = self.core.has_due_answers();
-            if self.binds.is_empty()
+            let landing_moved = self.core.refresh_key_windows();
+            if !landing_moved
+                && self.binds.is_empty()
                 && self.events.is_empty()
                 && !posted
                 && !retheme
@@ -5595,6 +5641,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 event.pending = true;
             }
         }
+        Message::CancelKeyLanding(id) => state.core.cancel_key_window(id),
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),
         Message::ContentCulling(enabled) => {
@@ -5783,7 +5830,10 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
-        Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
+        Message::Advance(..)
+        | Message::Flush(..)
+        | Message::HoldClock(..)
+        | Message::PrepareKeyLanding(..) => {
             unreachable!("the driver moves the clock")
         }
         Message::Shutdown => return false,
