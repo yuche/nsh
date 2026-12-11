@@ -35,6 +35,7 @@ mod os;
 mod picker;
 mod process;
 mod storage;
+mod text_file;
 mod updater;
 mod url_scheme;
 mod websocket;
@@ -42,6 +43,7 @@ mod webview;
 
 pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
+pub use text_file::TextFile;
 pub use updater::{
     PackageVersion, UpdatePrompt, UpdatePromptOptions, UpdaterHost, UpdaterSink, UpdaterTransport,
     prompt_for_update, set_update_presenter, set_updater_transport, updater_transport,

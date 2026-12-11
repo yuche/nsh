@@ -171,7 +171,7 @@ and with `nsh-engine`'s `js` (which every native platform enables); a runtime bu
 | Module | Where | Exports |
 |---|---|---|
 | `os` | `nsh_core::runtime::os` (`#[module(flat, default)]`) | `platform()`, `arch()`, `homedir()`, `EOL`, default |
-| `fs/promises` | `nsh_core::runtime::fs` | `readFile`, `writeFile`, `readdir`, `exists`, `unlink`, `rmdir`, `mkdir`, `stat`, `lstat`, `rename`, `readlink`, default; `Stats` and `Dirent` are `#[class(interface)]` (declared, no value) |
+| `fs/promises` | `nsh_core::runtime::fs` | `readFile`, `readTextFile`, `TextFile`, `writeFile`, `readdir`, `exists`, `unlink`, `rmdir`, `mkdir`, `stat`, `lstat`, `rename`, `readlink`, default; `Stats` and `Dirent` are `#[class(interface)]` (declared, no value) |
 | `process` | `nsh_core::runtime::process`, `nsh-js` `standard/process.rs` | `run`, `spawn`, `exit`, `platform`, `arch`, `nextTick`, `ChildProcess`, default (also `env` / `dataDir` getters); the default object is the global `process` |
 | `net` | `nsh_core::runtime::net` | `connect`, `Socket`, default |
 | `console` | `nsh-js` `standard/console.rs` | default: the VM's `console` (`log`, `info`, `debug`, `warn`, `error`) |
@@ -194,6 +194,8 @@ or bytes in flight, children, sockets, WebSockets, pending writes, listeners) `c
 `{ code, signal, stdout, stderr }` (`code` `null` and `signal` its name when a signal ended the child). The global
 `WebSocket` throws only for a wrong use (`SyntaxError`) or the shared quota: a URL not granted opens nothing and fires
 `error` and `close` (1006) a turn later (`standard/websocket.rs` `refused`), as a browser's refused connection does.
+A native component can declare a prop of type `nsh_core::runtime::TextFile`. Its generated TypeScript type is `import("fs/promises").TextFile`. The prop borrows validated UTF-8 through `as_str()`. Clones share the file allocation and may be sent to workers. A consumer that copies the text into its own model can then drop its clone. The runtime charges live snapshots to their originating VM until the last owner releases them. The JS handle uses a class with a prototype getter so publication does not compute the UTF-16 length.
+
 The work runs as core tasks on the engine's tokio runtime (`fs/promises` on its blocking threads). A call's
 `System` carries the VM's `Access`, data directory, `TrustedPaths`, `Quotas` and per-VM state (`Locals`:
 `process`'s children, killed at once and joined together when the VM goes), and the host's

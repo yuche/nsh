@@ -7,7 +7,7 @@
 // `ERR_ACCESS_DENIED`, naming the capability and what was asked for (a path
 // that climbs out of `${dataDir}` with `..` too). Its script checks each.
 import { Text, View, signal } from "nsh";
-import fs, { exists, lstat, mkdir, readFile, readdir, rename, rmdir, stat, unlink, writeFile } from "fs/promises";
+import fs, { exists, lstat, mkdir, readFile, readTextFile, TextFile, readdir, rename, rmdir, stat, unlink, writeFile } from "fs/promises";
 import { connect } from "net";
 import process, { run } from "process";
 
@@ -50,6 +50,17 @@ async function main() {
   await rename(`${root}/notes/a.txt`, `${root}/notes/b.txt`);
   show(`Renamed: ${await exists(`${root}/notes/a.txt`)} ${await exists(`${root}/notes/b.txt`)}`);
   await unlink(`${root}/notes/b.txt`);
+  const note = `${root}/notes/drafts/note.txt`;
+  await writeFile(note, "汉🪴");
+  const snapshot = await readTextFile(note);
+  await writeFile(note, "replacement");
+  await unlink(note);
+  const accessor = Object.getOwnPropertyDescriptor(TextFile.prototype, "length");
+  show(`Snapshot: ${snapshot instanceof TextFile} ${typeof accessor?.get === "function" && !Object.prototype.hasOwnProperty.call(snapshot, "length")} ${snapshot.length}`);
+  snapshot.dispose();
+  let released = false;
+  try { void snapshot.length; } catch { released = true; }
+  show(`Released: ${released}`);
   await rmdir(`${root}/notes/drafts`);
   show(`Removed: ${(await readdir(`${root}/notes`)).length}`);
   const missing = await readFile(`${root}/missing.txt`, "utf8").then(

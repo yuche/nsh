@@ -27,6 +27,7 @@ Each part of the API takes its names from one source, so an app's code never mix
 |---|---|
 | Components and their behavior (`nsh/base`, the interaction props of elements) | `gpui-base`, then GPUI, `gpui-component` (this page) |
 | What primitives show and the web APIs (`src`, `html`, styles, Tailwind, `fetch`, `window`'s events, the clipboard, storage) | HTML, the DOM and CSS, as a browser has them |
+| `fs/promises.readTextFile` | Native Shell extension. Reads a `TextFile` snapshot for Rust components. Its `length` counts UTF-16 code units, matching JavaScript strings. |
 | The standard modules (`process`, `os`, `fs/promises`, ...) | Node's names; values as Rust's `std::env::consts` gives them (`process.platform` is `"macos"`, `arch` `"aarch64"`; decided by the user, 2026-10-21), documented on each |
 | The environment (`nsh`'s accessors) | NSH's rules below: a lowercase accessor per value, `set<Value>` beside it |
 | React Native | none: a reference for which capabilities exist; the RN-shaped modules frozen as they are (below) |

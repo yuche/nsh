@@ -31,6 +31,8 @@ const MAX_PENDING: usize = 1024;
 /// is written, and data read (contents and directory names) until JS takes
 /// it.
 const MAX_IN_FLIGHT: usize = 64 * 1024 * 1024;
+/// Bytes shared by live text snapshots per VM after the read completes.
+const MAX_RETAINED_TEXT: usize = 64 * 1024 * 1024;
 /// The [`Quotas`] kind of outstanding operations.
 const PENDING: &str = "fs.pending";
 /// The [`Quotas`] kind of bytes in flight.
@@ -74,6 +76,21 @@ impl Fs {
         Ok(Later::new(async move {
             let _pending = pending;
             grant.read(&sys.quotas, text).await
+        }))
+    }
+
+    /// Reads an immutable UTF-8 snapshot for native components under the same
+    /// permissions and read limits as `readFile`. One VM may retain 64 MiB
+    /// across shared snapshots. Cloning a snapshot shares that charge.
+    pub(crate) fn read_text_file(
+        path: String,
+        sys: System,
+    ) -> Result<Later<Holding<super::text_file::handle::TextFile>>, JsError> {
+        let grant = grant(&sys, &path, false)?;
+        let pending = pending(&sys)?;
+        Ok(Later::new(async move {
+            let _pending = pending;
+            read_snapshot(grant, &sys).await
         }))
     }
 
@@ -351,6 +368,21 @@ impl<T: Ret> Ret for Holding<T> {
     fn classes(out: &mut Vec<&'static ClassDef>) {
         T::classes(out);
     }
+}
+
+async fn read_snapshot(
+    grant: Grant,
+    sys: &System,
+) -> Result<Holding<super::text_file::handle::TextFile>, JsError> {
+    let Holding { value, _held } = grant.read(&sys.quotas, true).await?;
+    let FileData::Text(text) = value else {
+        unreachable!("a UTF-8 file read returns text")
+    };
+    let snapshots = sys.locals.get::<super::text_file::Snapshots>();
+    Ok(Holding {
+        value: snapshots.retain(text, MAX_RETAINED_TEXT)?,
+        _held,
+    })
 }
 
 /// What `readdir` lists.
@@ -933,6 +965,19 @@ fn through_links(root: &Path, relative: &Path, follow: bool) -> PathBuf {
     }
 }
 
+/// Reads the reserved bytes and one byte of lookahead. A longer file needs
+/// another quota reservation before the next read on the same descriptor.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_reserved(
+    reader: &mut impl std::io::Read,
+    bytes: &mut Vec<u8>,
+    reserved: usize,
+) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let want = reserved - bytes.len() + 1;
+    Ok(reader.take(want as u64).read_to_end(bytes)? == want)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Grant {
     fn name(&self) -> &str {
@@ -1025,17 +1070,11 @@ impl Grant {
         let mut bytes = Vec::with_capacity(size);
         let mut file = file;
         loop {
-            let want = reserved - bytes.len() + 1;
             let reader = grant.clone();
             let (back, read, more) = blocking(move || {
-                use std::io::Read;
                 let mut bytes = bytes;
-                let before = bytes.len();
-                file.by_ref()
-                    .take(want as u64)
-                    .read_to_end(&mut bytes)
+                let more = read_reserved(&mut file, &mut bytes, reserved)
                     .map_err(|e| reader.error("read", "read", e))?;
-                let more = bytes.len() - before == want;
                 Ok((file, bytes, more))
             })
             .await?;
@@ -1639,6 +1678,86 @@ pub(crate) mod confined {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn text_file_reads_through_a_changed_metadata_size() {
+        use std::io::Cursor;
+        for reported in [0, 2, 4, 9] {
+            let mut file = Cursor::new(b"note");
+            let mut bytes = Vec::with_capacity(reported);
+            let more = super::read_reserved(&mut file, &mut bytes, reported).unwrap();
+            assert_eq!(more, reported < 4);
+            assert_eq!(bytes.len(), (reported + 1).min(4));
+            if more {
+                assert!(!super::read_reserved(&mut file, &mut bytes, 8).unwrap());
+            }
+            assert_eq!(bytes, b"note");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn text_file_reads_use_the_same_grants_utf8_and_byte_limits() {
+        use crate::{
+            access::{Access, Capabilities, TrustedPaths},
+            element::{Quotas, System},
+        };
+        let dir = std::env::temp_dir().join(format!("nsh-text-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut caps = Capabilities::default();
+        caps.fs.read = vec!["${dataDir}".into()];
+        let sys = System::new(
+            std::sync::Arc::new(Access {
+                declared: caps,
+                granted: None,
+            }),
+            Some(dir.clone()),
+            TrustedPaths::default(),
+            Quotas::default(),
+        );
+        let path = dir.join("sample");
+        let path = path.to_str().unwrap();
+        assert!(
+            super::Fs::read_text_file(
+                dir.parent().unwrap().to_string_lossy().into_owned(),
+                sys.clone()
+            )
+            .is_err()
+        );
+        let grant = || super::grant(&sys, path, false).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for text in ["", "abc", "汉語🪴"] {
+                std::fs::write(path, text).unwrap();
+                let held = super::read_snapshot(grant(), &sys).await.unwrap();
+                assert_eq!(held.value.length(), text.encode_utf16().count() as f64);
+                assert_eq!(sys.quotas.held(super::IN_FLIGHT), text.len());
+                drop(held);
+                assert_eq!(sys.quotas.held(super::IN_FLIGHT), 0);
+            }
+            std::fs::write(path, [0xff]).unwrap();
+            let err = super::read_snapshot(grant(), &sys).await.err().unwrap();
+            assert_eq!(err.code(), Some("EILSEQ"));
+            assert_eq!(sys.quotas.held(super::IN_FLIGHT), 0);
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(super::MAX_READ as u64 + 1)
+                .unwrap();
+            let err = super::read_snapshot(grant(), &sys).await.err().unwrap();
+            assert_eq!(err.code(), Some("ERR_FS_FILE_TOO_LARGE"));
+            std::fs::write(path, "full").unwrap();
+            let _full = sys
+                .quotas
+                .reserve(super::IN_FLIGHT, super::MAX_IN_FLIGHT, super::MAX_IN_FLIGHT)
+                .unwrap();
+            let err = super::read_snapshot(grant(), &sys).await.err().unwrap();
+            assert_eq!(err.code(), Some(crate::element::codes::QUOTA_EXCEEDED));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A pasted or dropped file is readable at its exact path, by the path
     /// as the event named it or its resolved form; nothing beside it, no
     /// write, and only within the host's grant when the host narrows.
@@ -2076,6 +2195,10 @@ mod tests {
         for line in [
             "export declare function readFile(path: string): Promise<Uint8Array>;",
             r#"export declare function readFile(path: string, encoding: "utf8" | { encoding: "utf8" }): Promise<string>;"#,
+            "export declare function readTextFile(path: string): Promise<TextFile>;",
+            "export declare class TextFile {",
+            "  private constructor();",
+            "  get length(): number;",
             "export declare function writeFile(path: string, data: string | Uint8Array): Promise<void>;",
             "export declare function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;",
             "export declare function readdir(path: string, options?: ReaddirOptions | null): Promise<(string)[]>;",
@@ -2093,6 +2216,7 @@ mod tests {
         ] {
             assert!(d.contains(line), "{line}\n{d}");
         }
-        assert!(!d.contains("declare class"), "{d}");
+        assert!(!d.contains("declare class Stats"), "{d}");
+        assert!(!d.contains("declare class Dirent"), "{d}");
     }
 }

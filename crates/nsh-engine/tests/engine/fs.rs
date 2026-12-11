@@ -130,6 +130,60 @@ fn support_dir(name: &str) -> (PathBuf, PathBuf) {
 
 const DATA_GRANT: &str = r#"{"fs":{"read":["${dataDir}"],"write":["${dataDir}"]}}"#;
 
+/// A native consumer whose input is decoded by the same JsValue path as a prop.
+#[nsh_core::element::class]
+struct FileReader(nsh_core::runtime::TextFile);
+
+#[nsh_core::element::class]
+impl FileReader {
+    pub fn new(file: nsh_core::runtime::TextFile) -> Self {
+        Self(file)
+    }
+
+    pub fn text(&self) -> String {
+        self.0.as_str().to_owned()
+    }
+}
+
+#[test]
+fn text_file_can_be_published_and_shared_without_reading_its_length() {
+    use nsh_core::element::Registry;
+    let dir = scratch("snapshot").canonicalize().unwrap();
+    let path = dir.join("note");
+    std::fs::write(&path, "汉🪴").unwrap();
+    let path = serde_json::to_string(&path).unwrap();
+    let mut readers = Registry::ui_set("test/readers");
+    readers.class::<FileReader>();
+    let app = r#"
+import { mount, signal, Text } from "nsh";
+import { readTextFile, TextFile } from "fs/promises";
+import { FileReader } from "test/readers";
+const shown = signal("waiting");
+mount(() => <Text>{shown()}</Text>);
+(async () => {
+    const file = await readTextFile(PATH);
+    const lazy = !Object.prototype.hasOwnProperty.call(file, "length")
+        && typeof Object.getOwnPropertyDescriptor(TextFile.prototype, "length")?.get === "function";
+    const first = new FileReader(file);
+    const second = new FileReader(file);
+    const units = file.length;
+    file.dispose();
+    let refused = 0;
+    for (const invalid of [file, { length: units }]) {
+        try { new FileReader(invalid); } catch { refused++; }
+    }
+    const text = first.text();
+    first.dispose();
+    shown.set(`done ${lazy} ${units} ${text} ${second.text()} ${refused}`);
+})().catch(error => shown.set(`done ${error}`));
+"#
+    .replace("PATH", &path);
+    let caps = serde_json::json!({ "fs": { "read": [&dir] } }).to_string();
+    let (_engine, rx) = crate::rust_classes::start_with(&app, vec![readers], Some(&caps));
+    assert_eq!(shown(&rx, "done"), "done true 3 汉🪴 汉🪴 2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Runs a gpui-shell probe: its `View` and `cx` are stand-ins, and its
 /// `notify` reports the state.
 fn probe(source: &str) -> String {

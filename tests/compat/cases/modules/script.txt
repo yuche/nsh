@@ -6,6 +6,8 @@ tap id:case-mod-standard-access
 expect Standard grants files=true tcp=true websocket=true global=true
 covers [fs/promises] default
 covers [fs/promises] readFile
+covers [fs/promises] readTextFile
+covers [fs/promises] TextFile
 covers [fs/promises] writeFile
 covers [fs/promises] readdir
 covers [fs/promises] exists

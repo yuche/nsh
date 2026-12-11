@@ -99,6 +99,8 @@ expect Lstat: dir true link false
 expect Listed: a.txt,drafts
 expect Entries: a.txt:file,drafts:dir
 expect Renamed: false true
+expect Snapshot: true true 3
+expect Released: true
 expect Removed: 0
 expect Missing: ENOENT
 # Outside the granted root, and what the app did not declare: refused,
@@ -109,6 +111,8 @@ expect Socket: ERR_ACCESS_DENIED network
 expect Process: ERR_ACCESS_DENIED process
 covers [fs/promises] default
 covers [fs/promises] readFile
+covers [fs/promises] readTextFile
+covers [fs/promises] TextFile
 covers [fs/promises] writeFile
 covers [fs/promises] readdir
 covers [fs/promises] exists

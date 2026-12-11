@@ -15,7 +15,7 @@ Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 
 | `zlib` | `deflate`、`deflateRaw`、`inflate`、`inflateRaw`、`gzip`、`gunzip`、`brotliCompress`、`brotliDecompress`、`zstdCompress`、`zstdDecompress` 及各自的 `Sync` 形式、默认导出（LLRT） |
 | `os` | `platform()`、`arch()`、`homedir()`、`EOL`、默认导出 |
 | `console` | 默认导出：VM 的 `console`（`log`、`info`、`debug`、`warn`、`error`） |
-| `fs/promises` | `readFile`、`writeFile`、`readdir`、`exists`、`mkdir`、`rename`、`unlink`、`rmdir`、`stat`、`lstat`、`readlink`、默认导出 |
+| `fs/promises` | `readFile`、`readTextFile`、`TextFile`、`writeFile`、`readdir`、`exists`、`mkdir`、`rename`、`unlink`、`rmdir`、`stat`、`lstat`、`readlink`、默认导出 |
 | `process` | `run`、`spawn`、`exit`、`platform`、`arch`、`nextTick`、`ChildProcess`、默认导出；默认导出对象还有 `env`、`dataDir` 和 `cacheDir`，它也是全局 `process` |
 | `net` | `connect`、`Socket`、默认导出 |
 | `websocket` | `connect(url, options?)` 解析为 `WebSocketConnection`（`read`、`write`、`close(code?, reason?)`、`closeCode`、`closeReason`）、`WebSocketConnection`、default；原生宿主上另有全局 `WebSocket` 构造器 |
@@ -99,7 +99,7 @@ async function loadSettings(): Promise<string> {
 
 ## 文件
 
-`fs/promises` 在原生宿主（macOS、Windows、Linux、iOS 和 Android）上读写原生文件，在浏览器中通过 Origin Private File System（OPFS）读写应用私有文件。每个路径在操作开始前都按 `capabilities.fs` 检查：`readFile`、`readdir`、`stat`、`lstat`、`readlink` 和 `exists` 使用 `read` 根目录，`writeFile`、`mkdir`、`rename`、`unlink` 和 `rmdir` 使用 `write` 根目录。所有失败都拒绝 Promise：授权范围之外的路径在任何磁盘操作之前以 `code` 为 `ERR_ACCESS_DENIED` 的错误拒绝（`permission` 为 `"fs"`，`resource` 为应用所写的路径）。图片、视频和声音显示的本地文件也按同样的 `read` 根目录检查（见
+`fs/promises` 在原生宿主（macOS、Windows、Linux、iOS 和 Android）上读写原生文件，在浏览器中通过 Origin Private File System（OPFS）读写应用私有文件。每个路径在操作开始前都按 `capabilities.fs` 检查：`readFile`、`readTextFile`、`readdir`、`stat`、`lstat`、`readlink` 和 `exists` 使用 `read` 根目录，`writeFile`、`mkdir`、`rename`、`unlink` 和 `rmdir` 使用 `write` 根目录。所有失败都拒绝 Promise：授权范围之外的路径在任何磁盘操作之前以 `code` 为 `ERR_ACCESS_DENIED` 的错误拒绝（`permission` 为 `"fs"`，`resource` 为应用所写的路径）。图片、视频和声音显示的本地文件也按同样的 `read` 根目录检查（见
 [沙箱](../docs/sandbox-and-capabilities.md#network)）。
 
 ```json
@@ -115,6 +115,8 @@ async function loadSettings(): Promise<string> {
 根目录可以是绝对路径、`${dataDir}`（宿主为此应用选定的数据目录）、`${pluginDir}`（应用目录）、`${homeDir}`、`${cacheDir}`（此应用的缓存目录，与 `cache_dir()` 相同；应用没有缓存目录时，例如 Web 或关闭磁盘缓存时，不授予任何权限），或相对于应用目录的路径。`"/"` 表示整个文件系统：在 Windows 上是所有本地磁盘（不含网络共享）。只有某个平台才有的绝对路径（Windows 上的 `C:/`、macOS 上的 `/Users`）在其他平台上不授予任何访问，`nsh check` 会对此给出警告。调用中的相对路径依次在每个授权根目录中解析。嵌入应用可以进一步缩小授权。每个操作都限定在其授权根目录之内，符号链接也是如此；绝对路径按书写形式检查，因此须通过根目录自身的路径（或其解析后的路径）访问，而不能经由根目录之外的符号链接。`lstat`、`readlink`、`exists`、`unlink`、`rename` 和 `rmdir` 作用于符号链接本身：目标不存在的符号链接 `exists` 为 `true`，`unlink` 删除链接并保留其目标。
 
 失败时的错误带有 Node 的错误属性：`code`（`ENOENT`、`EEXIST`、`ENOTDIR`、`EISDIR`、`ENOTEMPTY`、`ELOOP`、`EACCES`、`EPERM` 等；文本不是 UTF-8 时为 `EILSEQ`，超出读取上限时为 `ERR_FS_FILE_TOO_LARGE`）、`syscall` 和 `path`，因此可以用 `error.code === "ENOENT"` 判断文件不存在。授权范围之外的路径以 `ERR_ACCESS_DENIED` 拒绝，在 iOS 或 Android 上（这些平台的应用用 [`Storage`](./nsh.md#storage) 保存数据）的调用以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，参数错误（未知的编码或选项）以 `TypeError` 拒绝。
+
+`await readTextFile(path)` 返回可传给原生组件的不可变 `TextFile` 快照。它与 `readFile(path, "utf8")` 使用相同的读取权限、64 MiB 单文件上限和 UTF-8 校验。文件被替换后，快照仍保留原文。多个组件可共享快照，每个 VM 中仍被持有的快照合计最多 64 MiB，超出时以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。只读属性 `length` 在首次访问时计算 UTF-16 码元数。调用 `dispose()` 可提前释放 JS 句柄，已持有快照的组件仍可继续读取。
 
 `readFile` 返回 `Uint8Array`，指定 `"utf8"` 时返回字符串，可读取最大 64 MiB 的文件。`writeFile` 写入最多 8 MiB 的字符串或 `Uint8Array`，创建或替换一个普通文件。`readdir` 最多列出 10 000 个按名称排序的条目名（名称合计最多 1 MiB；更大的目录以 `code` 为 `ERR_OUT_OF_RANGE` 的 `RangeError` 拒绝），传入 `{ withFileTypes: true }` 时返回 `Dirent`（`name`、`isDirectory()`）。`stat` 和 `lstat` 返回 `Stats`，包含 `size`、`mode`、`mtimeMs` / `atimeMs` / `birthtimeMs`、`Date` 类型的 `mtime` / `atime` / `birthtime`，以及 `isFile()`、`isDirectory()` 和 `isSymbolicLink()`。`rmdir` 删除一个空目录。每个 VM 同时最多进行 1024 个操作，进行中的文件数据最多 64 MiB（交给 `writeFile` 直到写完的数据，以及读取后直到 Promise 完成的数据）；超出这些限制的调用以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝，超过 8 MiB 的 `writeFile` 以 `RangeError`（`code` 为 `ERR_OUT_OF_RANGE`）拒绝。
 
