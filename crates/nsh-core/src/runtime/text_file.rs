@@ -96,7 +96,7 @@ impl Local for Snapshots {}
 impl Snapshots {
     pub(super) fn retain(&self, text: String, limit: usize) -> Result<handle::TextFile, JsError> {
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
                 bytes.checked_add(text.len()).filter(|&sum| sum <= limit)
             })
             .map_err(|_| {
@@ -151,6 +151,25 @@ mod tests {
             assert_eq!(file.contents.0.utf16_length.get(), Some(&units));
             assert_eq!(file.length(), units as f64);
         }
+    }
+
+    #[test]
+    fn text_file_budget_counts_distinct_snapshots_per_runtime() {
+        let first = Snapshots::default();
+        let second = Snapshots::default();
+        let file = first.retain("ab".into(), 3).unwrap();
+        let other = first.retain("c".into(), 3).unwrap();
+        assert_eq!(
+            first.retain("d".into(), 3).err().unwrap().code(),
+            Some(codes::QUOTA_EXCEEDED)
+        );
+        let independent = second.retain("xyz".into(), 3).unwrap();
+        drop(file);
+        let replacement = first.retain("xy".into(), 3).unwrap();
+        assert_eq!(first.0.load(Ordering::Relaxed), 3);
+        drop((independent, replacement, other));
+        assert_eq!(first.0.load(Ordering::Relaxed), 0);
+        assert_eq!(second.0.load(Ordering::Relaxed), 0);
     }
 
     #[test]
