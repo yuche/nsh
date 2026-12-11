@@ -19,21 +19,57 @@ use crate::element::{
 pub struct TextFile(Arc<Contents>);
 
 struct Contents {
-    text: Box<str>,
+    text: Storage,
     utf16_length: OnceLock<usize>,
     retained: Arc<AtomicUsize>,
 }
 
+pub(super) struct Storage(Backing);
+
+enum Backing {
+    Heap(Box<str>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Mapped(memmap2::Mmap, usize),
+}
+
+impl From<String> for Storage {
+    fn from(text: String) -> Self {
+        Self(Backing::Heap(text.into_boxed_str()))
+    }
+}
+
+impl Storage {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn from_mapping(
+        pages: memmap2::Mmap,
+        len: usize,
+    ) -> Result<Self, std::str::Utf8Error> {
+        std::str::from_utf8(&pages[..len])?;
+        Ok(Self(Backing::Mapped(pages, len)))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        match &self.0 {
+            Backing::Heap(text) => text,
+            #[cfg(not(target_arch = "wasm32"))]
+            // SAFETY: from_mapping validates the initialized prefix. Its anonymous
+            // mapping is read-only and has no other writer.
+            Backing::Mapped(pages, len) => unsafe { std::str::from_utf8_unchecked(&pages[..*len]) },
+        }
+    }
+}
+
 impl Drop for Contents {
     fn drop(&mut self) {
-        self.retained.fetch_sub(self.text.len(), Ordering::Relaxed);
+        self.retained
+            .fetch_sub(self.text.as_str().len(), Ordering::Relaxed);
     }
 }
 
 impl TextFile {
     /// Borrows the snapshot's UTF-8 bytes as text, including after the JS handle is released.
     pub fn as_str(&self) -> &str {
-        &self.0.text
+        self.0.text.as_str()
     }
 
     fn utf16_length(&self) -> usize {
@@ -66,7 +102,7 @@ impl Eq for TextFile {}
 impl fmt::Debug for TextFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TextFile")
-            .field("bytes", &self.0.text.len())
+            .field("bytes", &self.0.text.as_str().len())
             .finish_non_exhaustive()
     }
 }
@@ -94,10 +130,12 @@ pub(super) struct Snapshots(Arc<AtomicUsize>);
 impl Local for Snapshots {}
 
 impl Snapshots {
-    pub(super) fn retain(&self, text: String, limit: usize) -> Result<handle::TextFile, JsError> {
+    pub(super) fn retain(&self, text: Storage, limit: usize) -> Result<handle::TextFile, JsError> {
         self.0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
-                bytes.checked_add(text.len()).filter(|&sum| sum <= limit)
+                bytes
+                    .checked_add(text.as_str().len())
+                    .filter(|&sum| sum <= limit)
             })
             .map_err(|_| {
                 JsError::Error(format!("retained text files would exceed {limit} bytes"))
@@ -105,9 +143,7 @@ impl Snapshots {
             })?;
         Ok(handle::TextFile {
             contents: TextFile(Arc::new(Contents {
-                // A file can shrink during a read. Drop any unused read capacity
-                // so the retained allocation matches the charge.
-                text: text.into_boxed_str(),
+                text,
                 utf16_length: OnceLock::new(),
                 retained: self.0.clone(),
             })),
@@ -140,11 +176,74 @@ pub(super) mod handle {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn last_native_reader_releases_the_snapshot_footprint() {
+        use std::io::Read;
+
+        use super::super::{fs::ReadBuffer, text_file_read::SnapshotRead};
+        const CHILD: &str = "NSH_TEST_TEXT_FILE_FOOTPRINT_CHILD";
+        const SIZE: usize = 16 * 1024 * 1024;
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate these kernel measurements from allocations in other tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::text_file::tests::last_native_reader_releases_the_snapshot_footprint",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("footprint_bytes"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{stdout}");
+            return;
+        }
+        fn footprint() -> u64 {
+            let mut info = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+            // SAFETY: the buffer matches RUSAGE_INFO_V0 and is read only on success.
+            unsafe {
+                assert_eq!(
+                    libc::proc_pid_rusage(
+                        libc::getpid(),
+                        libc::RUSAGE_INFO_V0,
+                        info.as_mut_ptr().cast()
+                    ),
+                    0
+                );
+                info.assume_init().ri_phys_footprint
+            }
+        }
+        let baseline = footprint();
+        let mut input = std::io::repeat(b'x').take(SIZE as u64);
+        let mut buffer = SnapshotRead::with_size(SIZE);
+        assert!(!buffer.read_reserved(&mut input, SIZE).unwrap());
+        let storage = buffer.finish(|e| JsError::Error(e.to_string())).unwrap();
+        let snapshots = Snapshots::default();
+        let handle = Instance::new(snapshots.retain(storage, SIZE).unwrap());
+        let reader = TextFile::capture(handle.clone()).unwrap();
+        handle.dispose();
+        assert_eq!(reader.as_str().len(), SIZE);
+        let retained = footprint();
+        drop(reader);
+        let released = footprint();
+        println!("footprint_bytes baseline={baseline} retained={retained} released={released}");
+        // Allow a few pages of process bookkeeping around the 16 MiB mapping.
+        assert!(retained > baseline + 15 * 1024 * 1024);
+        assert!(released + 15 * 1024 * 1024 < retained);
+        assert_eq!(snapshots.0.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn text_file_length_is_lazy_and_matches_utf16() {
         let snapshots = Snapshots::default();
         for text in ["", "plain ASCII", "éß", "中段", "A🌱", "𐀀\u{10ffff}"] {
-            let file = snapshots.retain(text.to_owned(), 64).unwrap();
+            let file = snapshots.retain(text.to_owned().into(), 64).unwrap();
             assert!(file.contents.0.utf16_length.get().is_none());
             let units = text.encode_utf16().count();
             assert_eq!(file.length(), units as f64);
@@ -157,15 +256,15 @@ mod tests {
     fn text_file_budget_counts_distinct_snapshots_per_runtime() {
         let first = Snapshots::default();
         let second = Snapshots::default();
-        let file = first.retain("ab".into(), 3).unwrap();
-        let other = first.retain("c".into(), 3).unwrap();
+        let file = first.retain("ab".to_owned().into(), 3).unwrap();
+        let other = first.retain("c".to_owned().into(), 3).unwrap();
         assert_eq!(
-            first.retain("d".into(), 3).err().unwrap().code(),
+            first.retain("d".to_owned().into(), 3).err().unwrap().code(),
             Some(codes::QUOTA_EXCEEDED)
         );
-        let independent = second.retain("xyz".into(), 3).unwrap();
+        let independent = second.retain("xyz".to_owned().into(), 3).unwrap();
         drop(file);
-        let replacement = first.retain("xy".into(), 3).unwrap();
+        let replacement = first.retain("xy".to_owned().into(), 3).unwrap();
         assert_eq!(first.0.load(Ordering::Relaxed), 3);
         drop((independent, replacement, other));
         assert_eq!(first.0.load(Ordering::Relaxed), 0);
@@ -178,7 +277,7 @@ mod tests {
         let source = "A🌱".to_owned();
         let len = source.len();
         let original = source.as_ptr();
-        let handle = Instance::new(snapshots.retain(source, len).unwrap());
+        let handle = Instance::new(snapshots.retain(source.into(), len).unwrap());
         let first = TextFile::capture(handle.clone()).unwrap();
         let second = TextFile::capture(handle.clone()).unwrap();
         assert_eq!(first.as_str().as_ptr(), original);
@@ -190,7 +289,11 @@ mod tests {
         drop(first);
         assert_eq!(snapshots.0.load(Ordering::Relaxed), len);
         assert_eq!(
-            snapshots.retain("x".into(), len).err().unwrap().code(),
+            snapshots
+                .retain("x".to_owned().into(), len)
+                .err()
+                .unwrap()
+                .code(),
             Some(codes::QUOTA_EXCEEDED)
         );
         std::thread::spawn(move || assert_eq!(second.as_str(), "A🌱"))

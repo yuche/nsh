@@ -194,6 +194,11 @@ or bytes in flight, children, sockets, WebSockets, pending writes, listeners) `c
 `{ code, signal, stdout, stderr }` (`code` `null` and `signal` its name when a signal ended the child). The global
 `WebSocket` throws only for a wrong use (`SyntaxError`) or the shared quota: a URL not granted opens nothing and fires
 `error` and `close` (1006) a turn later (`standard/websocket.rs` `refused`), as a browser's refused connection does.
+On native hosts, snapshots of at least 1 MiB use read-only anonymous pages. The runtime reads via the same confined
+file descriptor, validates UTF-8, and unmaps those pages when the last native or JS owner releases the snapshot.
+A file that changes after opening cannot change the published bytes. Web snapshots retain the host-provided bytes
+in owned storage.
+
 A native component can declare a prop of type `nsh_core::runtime::TextFile`. Its generated TypeScript type is `import("fs/promises").TextFile`. The prop borrows validated UTF-8 through `as_str()`. Clones share the file allocation and may be sent to workers. A consumer that copies the text into its own model can then drop its clone. The runtime charges live snapshots to their originating VM until the last owner releases them. The JS handle uses a class with a prototype getter so publication does not compute the UTF-16 length.
 
 The work runs as core tasks on the engine's tokio runtime (`fs/promises` on its blocking threads). A call's

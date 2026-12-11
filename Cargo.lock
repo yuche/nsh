@@ -3666,6 +3666,7 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
+ "memmap2",
  "naga",
  "nsh-core",
  "nsh-macros",

@@ -128,6 +128,7 @@ updater = ["dep:nsh-updater"]
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "sync", "macros"] }
 cap-std.workspace = true
+memmap2.workspace = true
 # The native WebSocket client (feature `websocket`).
 futures-util = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }

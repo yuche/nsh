@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// The largest file `readFile` returns.
-const MAX_READ: usize = 64 * 1024 * 1024;
+pub(super) const MAX_READ: usize = 64 * 1024 * 1024;
 /// The most data one `writeFile` writes.
 const MAX_WRITE: usize = 8 * 1024 * 1024;
 /// Operations one VM may have outstanding.
@@ -374,9 +374,32 @@ async fn read_snapshot(
     grant: Grant,
     sys: &System,
 ) -> Result<Holding<super::text_file::handle::TextFile>, JsError> {
-    let Holding { value, _held } = grant.read(&sys.quotas, true).await?;
-    let FileData::Text(text) = value else {
-        unreachable!("a UTF-8 file read returns text")
+    #[cfg(not(target_arch = "wasm32"))]
+    let Holding { value: text, _held } = {
+        let name = grant.name.clone();
+        let path = grant.path.clone();
+        let Holding {
+            value: bytes,
+            _held,
+        } = grant
+            .read_buffer::<super::text_file_read::SnapshotRead>(&sys.quotas)
+            .await?;
+        let value = blocking(move || bytes.finish(|e| decode_error(&name, &path, e))).await?;
+        Holding { value, _held }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let Holding { value: text, _held } = {
+        let Holding {
+            value: FileData::Text(text),
+            _held,
+        } = grant.read(&sys.quotas, true).await?
+        else {
+            unreachable!("a UTF-8 file read returns text")
+        };
+        Holding {
+            value: text.into(),
+            _held,
+        }
     };
     let snapshots = sys.locals.get::<super::text_file::Snapshots>();
     Ok(Holding {
@@ -968,14 +991,40 @@ fn through_links(root: &Path, relative: &Path, follow: bool) -> PathBuf {
 /// Reads the reserved bytes and one byte of lookahead. A longer file needs
 /// another quota reservation before the next read on the same descriptor.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_reserved(
-    reader: &mut impl std::io::Read,
-    bytes: &mut Vec<u8>,
-    reserved: usize,
-) -> std::io::Result<bool> {
-    use std::io::Read as _;
-    let want = reserved - bytes.len() + 1;
-    Ok(reader.take(want as u64).read_to_end(bytes)? == want)
+pub(super) trait ReadBuffer: Sized + Send + 'static {
+    fn with_size(size: usize) -> Self;
+    fn len(&self) -> usize;
+    fn read_reserved(
+        &mut self,
+        reader: &mut impl std::io::Read,
+        reserved: usize,
+    ) -> std::io::Result<bool>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadBuffer for Vec<u8> {
+    fn with_size(size: usize) -> Self {
+        Vec::with_capacity(size)
+    }
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn read_reserved(
+        &mut self,
+        reader: &mut impl std::io::Read,
+        reserved: usize,
+    ) -> std::io::Result<bool> {
+        use std::io::Read as _;
+        let want = reserved - self.len() + 1;
+        Ok(reader.take(want as u64).read_to_end(self)? == want)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_error(name: &str, path: &str, error: std::str::Utf8Error) -> JsError {
+    JsError::Error(format!("cannot decode `{name}` as UTF-8: {error}"))
+        .with_code("EILSEQ")
+        .with("path", path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1034,6 +1083,25 @@ impl Grant {
     }
 
     async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+        let details = text.then(|| (self.name.clone(), self.path.clone()));
+        let Holding {
+            value: bytes,
+            _held,
+        } = self.read_buffer::<Vec<u8>>(quotas).await?;
+        let value = if let Some((name, path)) = details {
+            blocking(move || {
+                String::from_utf8(bytes)
+                    .map(FileData::Text)
+                    .map_err(|e| decode_error(&name, &path, e.utf8_error()))
+            })
+            .await?
+        } else {
+            FileData::Bytes(bytes)
+        };
+        Ok(Holding { value, _held })
+    }
+
+    async fn read_buffer<B: ReadBuffer>(self, quotas: &Quotas) -> Result<Holding<B>, JsError> {
         let name = self.name.clone();
         let too_big = move |len: usize| {
             JsError::Error(format!(
@@ -1067,13 +1135,14 @@ impl Grant {
         // what is read never goes past what is held by more than the byte
         // that tells growth from the end, and more is held a chunk at a time.
         let grant = std::sync::Arc::new(grant);
-        let mut bytes = Vec::with_capacity(size);
+        let mut bytes = B::with_size(size);
         let mut file = file;
         loop {
             let reader = grant.clone();
             let (back, read, more) = blocking(move || {
                 let mut bytes = bytes;
-                let more = read_reserved(&mut file, &mut bytes, reserved)
+                let more = bytes
+                    .read_reserved(&mut file, reserved)
                     .map_err(|e| reader.error("read", "read", e))?;
                 Ok((file, bytes, more))
             })
@@ -1096,33 +1165,17 @@ impl Grant {
         if bytes.len() > MAX_READ {
             return Err(too_big(bytes.len()));
         }
-        let value = if text {
-            let decoder = grant.clone();
-            // Valid UTF-8 keeps its length, and so what it holds of the
-            // budget.
-            blocking(move || {
-                String::from_utf8(bytes).map(FileData::Text).map_err(|e| {
-                    JsError::Error(format!("cannot decode `{}` as UTF-8: {e}", decoder.name))
-                        .with_code("EILSEQ")
-                        .with("path", decoder.path.as_str())
-                })
-            })
-            .await?
-        } else {
-            FileData::Bytes(bytes)
-        };
-        let len = match &value {
-            FileData::Text(text) => text.len(),
-            FileData::Bytes(bytes) => bytes.len(),
-            FileData::TooLong(len) => *len,
-        };
+        let len = bytes.len();
         drop(held);
         // At most what was held a moment ago: it fits.
         let held: Vec<Held> = quotas
             .reserve(IN_FLIGHT, len, MAX_IN_FLIGHT)
             .into_iter()
             .collect();
-        Ok(Holding { value, _held: held })
+        Ok(Holding {
+            value: bytes,
+            _held: held,
+        })
     }
 
     async fn write(self, bytes: Vec<u8>) -> Result<(), JsError> {
@@ -1685,11 +1738,11 @@ mod tests {
         for reported in [0, 2, 4, 9] {
             let mut file = Cursor::new(b"note");
             let mut bytes = Vec::with_capacity(reported);
-            let more = super::read_reserved(&mut file, &mut bytes, reported).unwrap();
+            let more = super::ReadBuffer::read_reserved(&mut bytes, &mut file, reported).unwrap();
             assert_eq!(more, reported < 4);
             assert_eq!(bytes.len(), (reported + 1).min(4));
             if more {
-                assert!(!super::read_reserved(&mut file, &mut bytes, 8).unwrap());
+                assert!(!super::ReadBuffer::read_reserved(&mut bytes, &mut file, 8).unwrap());
             }
             assert_eq!(bytes, b"note");
         }

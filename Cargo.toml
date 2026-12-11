@@ -281,6 +281,7 @@ quickjs-jit-stdlib = { version = "=0.14.2", default-features = false, features =
 # `wasm_js` feature an app's crate may enable (#4711, rust-random/getrandom#876).
 getrandom-stdlib = { package = "getrandom", version = "0.4.4", default-features = false }
 cap-std = "4.0.3"
+memmap2 = "0.9.12"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 # The TLS crypto provider for the WebSocket client: on Android nothing else selects one (ureq is off there), so
