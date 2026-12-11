@@ -386,7 +386,8 @@ pub(super) fn document() {
                 let full: Retained<NSString> = msg_send![element, accessibilityValue];
                 assert_eq!(full.to_string(), expected);
                 let range: NSRange = NSRange::new(1, 1);
-                let half: Retained<NSString> = msg_send![element, accessibilityStringForRange: range];
+                let half: Retained<NSString> =
+                    msg_send![element, accessibilityStringForRange: range];
                 assert_eq!(half.length(), 1);
                 assert_eq!(
                     half.characterAtIndex(0),
@@ -398,8 +399,7 @@ pub(super) fn document() {
             }
             let attribute = NSString::from_str("AXStringForRange");
             let parameter = NSValue::valueWithRange(NSRange::new(1, 2));
-            let substring: Retained<NSString> =
-                msg_send![&*field, accessibilityAttributeValue: &*attribute, forParameter: &*parameter];
+            let substring: Retained<NSString> = msg_send![&*field, accessibilityAttributeValue: &*attribute, forParameter: &*parameter];
             assert_eq!(
                 substring.to_string(),
                 expected.chars().nth(1).unwrap().to_string()
