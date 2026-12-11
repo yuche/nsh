@@ -659,9 +659,26 @@ pub(crate) fn announce(widget: &impl IsA<gtk::Accessible>, text: &str) {
     widget.announce(text, gtk::AccessibleAnnouncementPriority::Medium);
 }
 
+fn document(view: &NshView, editor: &gtk::Widget) {
+    let (document, selection) = {
+        let state = view.state();
+        let a = &state.props.accessibility;
+        (
+            a.document.clone(),
+            a.value.as_ref().and_then(|v| v.text_selection),
+        )
+    };
+    crate::accessible_editor::update(editor, document.as_ref(), selection);
+}
+
 /// Brings what GTK knows of the view up to date; true if its label
 /// changed.
 fn update(view: &NshView) -> bool {
+    if view.kind() == ViewKind::Input
+        && let Some(editor) = crate::text_input::editor(view)
+    {
+        document(view, &editor);
+    }
     let (spec, old, live) = {
         let mut s = view.state_mut();
         let s = &mut *s;
@@ -729,6 +746,7 @@ fn host_spec(spec: &Spec) -> Spec {
 /// An input's editor was replaced (single line to several, or back):
 /// gives the new one everything the old one had.
 pub(crate) fn editor_replaced(surface: &Surface, view: &NshView, editor: &gtk::Widget) {
+    document(view, editor);
     let spec = view.state().access.spec.clone();
     if let Some(spec) = spec {
         apply(editor.upcast_ref(), None, &spec);

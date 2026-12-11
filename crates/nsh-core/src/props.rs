@@ -300,7 +300,10 @@ crate::static_reactive!(Vec<AccessibilityActionDef>: Vec<AccessibilityActionDef>
 /// Cloning retains the same revision. Construct a new snapshot when its text changes.
 #[derive(Clone)]
 #[non_exhaustive]
-pub struct AccessibilityDocument(Arc<DocumentReader>);
+pub struct AccessibilityDocument {
+    reader: Arc<DocumentReader>,
+    character_count: Option<usize>,
+}
 
 struct DocumentReader {
     length: usize,
@@ -315,15 +318,30 @@ impl AccessibilityDocument {
         length: usize,
         read: impl Fn(std::ops::Range<usize>) -> Vec<u16> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(DocumentReader {
-            length,
-            read: Box::new(read),
-        }))
+        Self {
+            reader: Arc::new(DocumentReader {
+                length,
+                read: Box::new(read),
+            }),
+            character_count: None,
+        }
+    }
+
+    /// Supplies the number of Unicode scalar values in this revision, for platforms
+    /// that report text changes in characters. A rope can supply this from its index.
+    pub fn with_character_count(mut self, count: usize) -> Self {
+        self.character_count = Some(count);
+        self
+    }
+
+    /// Returns the supplied Unicode scalar count without reading the snapshot.
+    pub fn character_count(&self) -> Option<usize> {
+        self.character_count
     }
 
     /// Returns this revision's UTF-16 length without accessing its text.
     pub fn len_utf16(&self) -> usize {
-        self.0.length
+        self.reader.length
     }
 
     /// Reads an exact range. An invalid range or a short or long response returns
@@ -336,7 +354,7 @@ impl AccessibilityDocument {
         if length == 0 {
             return Some(Vec::new());
         }
-        let units = (self.0.read)(start..end);
+        let units = (self.reader.read)(start..end);
         (units.len() == length).then_some(units)
     }
 }
@@ -357,7 +375,7 @@ impl std::fmt::Debug for AccessibilityDocument {
 
 impl PartialEq for AccessibilityDocument {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.reader, &other.reader) && self.character_count == other.character_count
     }
 }
 

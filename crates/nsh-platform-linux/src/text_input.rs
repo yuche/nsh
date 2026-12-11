@@ -1165,7 +1165,7 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
 
 fn new_editor(multiline: bool) -> Editor {
     if multiline {
-        let view = gtk::TextView::new();
+        let view = crate::accessible_editor::new();
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_accepts_tab(false);
         let scroller = gtk::ScrolledWindow::new();

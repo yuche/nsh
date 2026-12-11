@@ -16,6 +16,7 @@
 #![cfg(target_os = "linux")]
 
 mod access;
+mod accessible_editor;
 #[cfg(feature = "dev")]
 mod agent;
 mod animation;
@@ -27,6 +28,7 @@ mod decor;
 mod desktop_file;
 #[cfg(feature = "dev")]
 pub mod dev;
+mod document_text;
 mod file_drop;
 mod file_requests;
 mod fps;

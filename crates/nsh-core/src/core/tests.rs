@@ -79800,6 +79800,10 @@ fn accessibility_document_reads_only_valid_utf16_ranges() {
         counter.fetch_add(1, Ordering::Relaxed);
         units[r].to_vec()
     });
+    assert_eq!(snapshot.character_count(), None);
+    let counted = snapshot.clone().with_character_count(3);
+    assert_eq!(counted.character_count(), Some(3));
+    assert_eq!(counted, counted.clone());
     assert_eq!(snapshot.len_utf16(), 4);
     assert_eq!(snapshot.clone(), snapshot);
     assert_eq!(snapshot.units(4, 0), Some(Vec::new()));
