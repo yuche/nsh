@@ -54,6 +54,9 @@ use nsh_core::{
 
 use crate::{surface::Surface, view::NshView};
 
+mod access_document;
+use access_document::DocumentTextView;
+
 /// The widget that edits.
 #[derive(Clone)]
 enum Editor {
@@ -1165,7 +1168,7 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
 
 fn new_editor(multiline: bool) -> Editor {
     if multiline {
-        let view = gtk::TextView::new();
+        let view = DocumentTextView::new().upcast::<gtk::TextView>();
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_accepts_tab(false);
         let scroller = gtk::ScrolledWindow::new();
@@ -1181,6 +1184,16 @@ fn new_editor(multiline: bool) -> Editor {
                 .property("accessible-role", gtk::AccessibleRole::TextBox)
                 .build(),
         )
+    }
+}
+
+/// Gives the input's accessible text view a new document without reading it.
+pub(crate) fn accessibility_document(
+    editor: &gtk::Widget,
+    document: Option<nsh_core::AccessibilityDocument>,
+) {
+    if let Some(editor) = editor.downcast_ref::<DocumentTextView>() {
+        editor.set_document(document);
     }
 }
 

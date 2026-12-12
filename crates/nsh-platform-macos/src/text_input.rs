@@ -1731,13 +1731,6 @@ fn value_object(value: Retained<NSValue>) -> Option<Retained<AnyObject>> {
     Some(Retained::into_super(Retained::into_super(value)))
 }
 
-/// An `NSString` as an object.
-fn string_object(text: &str) -> Option<Retained<AnyObject>> {
-    Some(Retained::into_super(Retained::into_super(
-        NSString::from_str(text),
-    )))
-}
-
 /// What a keyboard sink's text view answers for the parameterized
 /// `attribute` (`AXBoundsForRange`, `AXStringForRange`) from its editor's
 /// text; `None` for one it leaves to NSTextView.
@@ -1781,9 +1774,11 @@ fn sink_parameterized(
             // SAFETY: a plain value.
             value_object(unsafe { NSValue::valueWithRect(rect) })
         }
-        "AXStringForRange" => string_object(&text.string_for(range.location, range.length)),
+        "AXStringForRange" => text
+            .string_for(range.location, range.length)
+            .map(Into::into),
         "AXAttributedStringForRange" => {
-            let string = NSString::from_str(&text.string_for(range.location, range.length));
+            let string = text.string_for(range.location, range.length)?;
             let attributed = NSAttributedString::from_nsstring(&string);
             Some(Retained::into_super(Retained::into_super(attributed)))
         }
@@ -1801,7 +1796,7 @@ fn sink_attribute(
 ) -> Option<Retained<AnyObject>> {
     let (from, to) = text.selection;
     match &*attribute.to_string() {
-        "AXValue" => string_object(&text.value),
+        "AXValue" => text.value().map(Into::into),
         "AXNumberOfCharacters" => Some(Retained::into_super(Retained::into_super(
             Retained::into_super(NSNumber::new_isize(text.len() as isize)),
         ))),
@@ -1826,9 +1821,9 @@ fn sink_attribute(
         "AXVisibleCharacterRange" => {
             value_object(unsafe { NSValue::valueWithRange(NSRange::new(0, text.len())) })
         }
-        "AXSelectedText" => {
-            string_object(&text.string_for(from as usize, to.saturating_sub(from) as usize))
-        }
+        "AXSelectedText" => text
+            .string_for(from as usize, to.saturating_sub(from) as usize)
+            .map(Into::into),
         "AXSize" => value_object(unsafe { NSValue::valueWithSize(text.frame()?.size) }),
         // AX's position is the top left, from the main screen's top left.
         "AXPosition" => {
@@ -2257,7 +2252,7 @@ define_text_view!(
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<AnyObject>> {
             match self.sink_text() {
-                Some(text) => Some(Retained::into_super(Retained::into_super(NSString::from_str(&text.value)))),
+                Some(text) => text.value().map(Into::into),
                 // SAFETY: NSTextView's own value.
                 None => unsafe { msg_send![super(self), accessibilityValue] },
             }
@@ -2290,7 +2285,7 @@ define_text_view!(
                 Some(text) => {
                     let (from, to) = text.selection;
                     let len = to.saturating_sub(from) as usize;
-                    Some(NSString::from_str(&text.string_for(from as usize, len)))
+                    text.string_for(from as usize, len)
                 }
                 // SAFETY: NSTextView's own text.
                 None => unsafe { msg_send![super(self), accessibilitySelectedText] },
@@ -2309,7 +2304,7 @@ define_text_view!(
         #[unsafe(method_id(accessibilityStringForRange:))]
         fn accessibility_string_for_range(&self, range: NSRange) -> Option<Retained<NSString>> {
             match self.sink_text() {
-                Some(text) => Some(NSString::from_str(&text.string_for(range.location, range.length))),
+                Some(text) => text.string_for(range.location, range.length),
                 // SAFETY: NSTextView's own text.
                 None => unsafe { msg_send![super(self), accessibilityStringForRange: range] },
             }

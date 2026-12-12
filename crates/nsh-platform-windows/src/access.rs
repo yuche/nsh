@@ -525,15 +525,23 @@ fn content_name(view: &NshView, out: &mut String) {
 /// The help text: a value that is not a range's, and the hint.
 pub(crate) fn help_of(a: &Accessibility, control: Option<Control>) -> Option<String> {
     let ranged = control.is_some_and(Control::is_range);
-    let value_text = a
-        .value
-        .as_ref()
-        .and_then(|v| v.text.as_deref())
-        .filter(|_| !ranged);
+    let value_text = if ranged {
+        None
+    } else {
+        a.value
+            .as_ref()
+            .and_then(|value| value.text.as_deref())
+            .map(str::to_owned)
+            .or_else(|| {
+                let document = a.document.as_ref()?;
+                let units = document.units(0, document.length)?;
+                Some(String::from_utf16_lossy(&units))
+            })
+    };
     match (value_text, a.hint.as_deref()) {
-        (Some(v), Some(h)) => Some(format!("{v}. {h}")),
-        (Some(t), None) | (None, Some(t)) => Some(t.to_owned()),
-        (None, None) => None,
+        (Some(value), Some(hint)) => Some(format!("{value}. {hint}")),
+        (Some(value), None) => Some(value),
+        (None, hint) => hint.map(str::to_owned),
     }
 }
 
@@ -1289,6 +1297,23 @@ mod tests {
         assert_eq!(name_of(&find(&all, 4)).as_deref(), Some("Heading"));
         // Plain containers have no name.
         assert_eq!(name_of(&find(&all, 2)), None);
+    }
+
+    #[test]
+    fn document_text_is_available_through_uia_help() {
+        let text: Vec<_> = "A🌟終".encode_utf16().collect();
+        let edit = Accessibility {
+            hint: Some("Editor".into()),
+            document: Some(nsh_core::AccessibilityDocument::new(
+                text.len(),
+                move |range| text[range].to_vec(),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            help_of(&edit, Some(Control::Edit)).as_deref(),
+            Some("A🌟終. Editor")
+        );
     }
 
     #[test]

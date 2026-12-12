@@ -296,6 +296,49 @@ pub struct AccessibilityActionDef {
 
 crate::static_reactive!(Vec<AccessibilityActionDef>: Vec<AccessibilityActionDef>);
 
+/// A native text snapshot. The platform requests UTF-16 units only when queried.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct AccessibilityDocument {
+    /// Total UTF-16 code units in this revision.
+    pub length: usize,
+    read: Arc<dyn Fn(std::ops::Range<usize>) -> Vec<u16> + Send + Sync>,
+}
+
+impl AccessibilityDocument {
+    /// Publishes an immutable snapshot to the platform.
+    pub fn new(
+        length: usize,
+        read: impl Fn(std::ops::Range<usize>) -> Vec<u16> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            length,
+            read: Arc::new(read),
+        }
+    }
+    /// Returns exactly the requested units, including partial surrogate pairs.
+    pub fn units(&self, start: usize, length: usize) -> Option<Vec<u16>> {
+        let end = start.checked_add(length)?;
+        if end > self.length {
+            return None;
+        }
+        let units = (self.read)(start..end);
+        (units.len() == length).then_some(units)
+    }
+}
+impl std::fmt::Debug for AccessibilityDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessibilityDocument")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for AccessibilityDocument {
+    fn eq(&self, other: &Self) -> bool {
+        self.length == other.length && Arc::ptr_eq(&self.read, &other.read)
+    }
+}
+
 /// Accessibility of one view.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Accessibility {
@@ -319,6 +362,8 @@ pub struct Accessibility {
     pub state: AccessibilityState,
     /// `accessibilityValue`.
     pub value: Option<AccessibilityValue>,
+    /// Optional native document supplied by a text editor.
+    pub document: Option<AccessibilityDocument>,
     /// `accessibilityElementsHidden` / `importantForAccessibility:
     /// "no-hide-descendants"`: hide the view and its subtree.
     pub hidden: bool,
@@ -417,6 +462,9 @@ pub enum AccessibilityProp {
     /// `accessibilityValue`: the value of a range or textual element.
     #[prop(js = "accessibilityValue")]
     Value(Option<AccessibilityValue>),
+    /// Rust-provided text snapshot.
+    #[prop(internal, reset = AccessibilityProp::Document(None))]
+    Document(Option<AccessibilityDocument>),
     /// `accessibilityElementsHidden`: hides the view and its subtree from assistive
     /// technologies.
     #[prop(js = "accessibilityElementsHidden")]
@@ -1062,4 +1110,32 @@ impl LayoutAnimation {
         )),
         delete: Some(LayoutTransition::new(LayoutCurve::Linear, 700.0)),
     };
+}
+
+#[cfg(test)]
+mod accessibility_document_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::AccessibilityDocument;
+
+    #[test]
+    fn reads_only_requested_utf16_units() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let doc = AccessibilityDocument::new(4, move |range| {
+            seen.lock().unwrap().push(range.clone());
+            [65, 0xd83e, 0xdd80, 66][range].to_vec()
+        });
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(doc.units(2, 1), Some(vec![0xdd80]));
+        assert_eq!(doc.units(4, 0), Some(vec![]));
+        assert_eq!(doc.units(3, 2), None);
+        assert_eq!(doc.units(usize::MAX, 2), None);
+        assert_eq!(*requests.lock().unwrap(), [2..3, 4..4]);
+        assert!(
+            AccessibilityDocument::new(4, |_| vec![])
+                .units(0, 3)
+                .is_none()
+        );
+    }
 }

@@ -169,11 +169,11 @@ pub use crate::{
         WheelDelta, WheelEvent, dialog_default_button,
     },
     props::{
-        Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,
-        AccessibilityRole, AccessibilityState, AccessibilityValue, Checked, EdgeInsets,
-        GestureValues, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, LiveRegion,
-        PanActivation, PanDirection, PanEdge, PointerEvents, Ripple, ScrollEdge, ScrollEdgeElement,
-        ViewProps,
+        Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityDocument,
+        AccessibilityProp, AccessibilityRole, AccessibilityState, AccessibilityValue, Checked,
+        EdgeInsets, GestureValues, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition,
+        LiveRegion, PanActivation, PanDirection, PanEdge, PointerEvents, Ripple, ScrollEdge,
+        ScrollEdgeElement, ViewProps,
     },
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,

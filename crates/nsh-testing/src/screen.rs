@@ -9,14 +9,14 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
-    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
-    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, StickyCell,
-    ViewKind,
+    AccessibilityDocument, AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds,
+    Command, EventKind, EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig,
+    ModalPresentation, MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points,
+    SheetDetent, Size, StickyCell, ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
@@ -361,6 +361,7 @@ struct View {
     accessibility_hidden: bool,
     /// A composite input's document text, distinct from its keyboard sink.
     value_text: Option<Arc<str>>,
+    document: Option<Box<DocumentValue>>,
     /// Its `accessibilityLevel`.
     level: Option<u32>,
     /// Its `accessibilityDescription`.
@@ -447,6 +448,25 @@ pub struct NativeComponent {
     pub name: Arc<str>,
     /// Its props, by name.
     pub props: BTreeMap<Arc<str>, nsh_core::JsonValue>,
+}
+
+#[derive(Debug)]
+struct DocumentValue {
+    snapshot: AccessibilityDocument,
+    text: OnceLock<String>,
+}
+
+impl View {
+    fn semantic_text(&self) -> Option<&str> {
+        if let Some(document) = &self.document {
+            return Some(document.text.get_or_init(|| {
+                let snapshot = &document.snapshot;
+                let units = snapshot.units(0, snapshot.length).unwrap_or_default();
+                String::from_utf16_lossy(&units)
+            }));
+        }
+        self.value_text.as_deref()
+    }
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -879,6 +899,15 @@ impl Screen {
                     .value
                     .as_ref()
                     .and_then(|v| v.text.clone());
+                let document = &props.accessibility.document;
+                if view.document.as_deref().map(|value| &value.snapshot) != document.as_ref() {
+                    view.document = document.clone().map(|snapshot| {
+                        Box::new(DocumentValue {
+                            snapshot,
+                            text: OnceLock::new(),
+                        })
+                    });
+                }
                 view.level = props.accessibility.level;
                 view.description = props.accessibility.description.clone();
                 view.orientation = props.accessibility.orientation;
@@ -1458,7 +1487,7 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 current: v.accessibility_state.current,
                 busy: v.accessibility_state.busy,
-                value: v.value_text.as_deref().map(str::to_owned),
+                value: v.semantic_text().map(str::to_owned),
                 multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
                 description: v.description.as_deref().map(str::to_owned),
@@ -2510,7 +2539,7 @@ impl Screen {
 
     #[cfg(feature = "agent")]
     pub(crate) fn semantic_input_text(&self, id: NodeId) -> Option<&str> {
-        self.nodes.get(&id)?.value_text.as_deref()
+        self.nodes.get(&id)?.semantic_text()
     }
 
     #[cfg(feature = "agent")]
@@ -2533,7 +2562,7 @@ impl Screen {
             Pick::One(id) => Ok(self
                 .nodes
                 .get(&id)
-                .and_then(|v| v.value_text.as_deref())
+                .and_then(View::semantic_text)
                 .or_else(|| self.input(id).map(|input| input.text.as_str()))),
             Pick::Many(n) => Err(format!("`{selector}` matches {n} inputs")),
             Pick::None | Pick::Disabled => Ok(None),

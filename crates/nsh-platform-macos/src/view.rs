@@ -1625,11 +1625,24 @@ define_class!(
             })
         }
 
+        #[unsafe(method_id(accessibilityStringForRange:))]
+        fn document_range(&self, range: NSRange) -> Option<Retained<NSString>> {
+            if let Some(doc) = crate::access::document(&NshView(self.retain())) {
+                crate::access::document_string(&doc, range)
+            } else {
+                // SAFETY: NSView's implementation of the requested range.
+            unsafe { msg_send![super(self), accessibilityStringForRange: range] }
+            }
+        }
+
         // Its value, else for static text that folds its content (an
         // option, a tree item) the texts in it
         // ([`crate::access::content_value`]).
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<AnyObject>> {
+            if let Some(doc) = crate::access::document(&NshView(self.retain())) {
+                crate::access::document_string(&doc, NSRange::new(0, doc.length)).map(Into::into)
+            } else {
             // SAFETY: NSView's own value, as `setAccessibilityValue:` set it.
             let own: Option<Retained<AnyObject>> =
                 unsafe { msg_send![super(self), accessibilityValue] };
@@ -1637,6 +1650,7 @@ define_class!(
                 crate::access::content_value(&NshView(self.retain()))
                     .map(|name| Retained::into_super(Retained::into_super(NSString::from_str(&name))))
             })
+            }
         }
 
         // The app's custom actions ([`crate::access::custom_actions`]),

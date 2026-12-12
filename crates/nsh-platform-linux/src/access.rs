@@ -376,6 +376,12 @@ pub(crate) fn created(surface: &Surface, view: &NshView) {
 pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
     // Read before borrowing the state mutably: `id()` borrows it too.
     let id = view.id();
+    if view.kind() == ViewKind::Input
+        && let Some(editor) = crate::text_input::editor(view)
+    {
+        let document = view.state().props.accessibility.document.clone();
+        crate::text_input::accessibility_document(&editor, document);
+    }
     let test_id = {
         let mut s = view.state_mut();
         let s = &mut *s;
@@ -729,7 +735,14 @@ fn host_spec(spec: &Spec) -> Spec {
 /// An input's editor was replaced (single line to several, or back):
 /// gives the new one everything the old one had.
 pub(crate) fn editor_replaced(surface: &Surface, view: &NshView, editor: &gtk::Widget) {
-    let spec = view.state().access.spec.clone();
+    let (spec, document) = {
+        let state = view.state();
+        (
+            state.access.spec.clone(),
+            state.props.accessibility.document.clone(),
+        )
+    };
+    crate::text_input::accessibility_document(editor, document);
     if let Some(spec) = spec {
         apply(editor.upcast_ref(), None, &spec);
     }

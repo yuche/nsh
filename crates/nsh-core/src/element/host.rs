@@ -888,6 +888,17 @@ impl Input {
         self.bind_prop(select, |select: bool| Prop::SelectTextOnFocus(select))
     }
 
+    /// Supplies the accessibility document through a native snapshot.
+    #[doc(hidden)]
+    pub fn accessibility_document(
+        self,
+        value: impl IntoReactive<Option<crate::AccessibilityDocument>>,
+    ) -> Self {
+        self.bind_prop(value, |v| {
+            Prop::Accessibility(crate::AccessibilityProp::Document(v))
+        })
+    }
+
     /// The caret is drawn (default yes; TS: `caret`).
     pub fn caret(self, caret: impl IntoReactive<bool>) -> Self {
         self.bind_prop(caret, |caret: bool| Prop::Caret(caret))
