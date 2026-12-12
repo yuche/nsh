@@ -44,6 +44,8 @@ wuff.workspace = true
 skrifa.workspace = true
 
 [features]
+# Report the nested virtual rows and copied fragments of each selection endpoint.
+indexed-selection = []
 # SVG images for the native backends (`svg`: sniffing, sizes and rasters with
 # resvg). The web runtime leaves it off: the browser draws SVG itself.
 svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]

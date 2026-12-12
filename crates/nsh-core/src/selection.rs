@@ -936,6 +936,21 @@ pub fn end_fields(ends: [(u64, u32); 2]) -> [(&'static str, crate::PayloadValue)
 pub const ITEM_FIELDS: [(&str, &str); 2] =
     [("anchorKey", "anchorOffset"), ("focusKey", "focusOffset")];
 
+/// Rust selection endpoint data for a nested virtual list.
+#[cfg(feature = "indexed-selection")]
+pub(crate) const INDEXED_END_FIELDS: [(&str, &str, &str); 2] = [
+    (
+        "indexedAnchorRows",
+        "indexedAnchorOffset",
+        "indexedAnchorTexts",
+    ),
+    (
+        "indexedFocusRows",
+        "indexedFocusOffset",
+        "indexedFocusTexts",
+    ),
+];
+
 /// What the app's runtime calls a row of a virtual list: the key a
 /// selection's end names the row's item by (`onSelectionChange`'s `anchor`
 /// and `focus`).

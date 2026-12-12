@@ -5522,11 +5522,13 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             // lists go by their index.
             if event == EventKind::SelectionChange {
                 state.core.locate_selection(id, &mut payload);
-                state.core.name_selection_ends(&mut payload, |list, index| {
-                    script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {
-                        s.list_item_key(list, index)
-                    })
-                });
+                state
+                    .core
+                    .name_selection_ends_in(Some(id), &mut payload, |list, index| {
+                        script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {
+                            s.list_item_key(list, index)
+                        })
+                    });
             }
             if event == EventKind::Paste {
                 payload = payload.into_paste();

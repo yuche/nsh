@@ -102,6 +102,9 @@ macro_rules! decl {
     };
 }
 
+#[cfg(feature = "indexed-selection")]
+#[doc(hidden)]
+pub use events::IndexedSelectionEnd;
 pub use nsh_macros::{
     Event, JsObject, PropEnum, Props, asset, assets, class, component, methods, module,
     native_components, native_module,

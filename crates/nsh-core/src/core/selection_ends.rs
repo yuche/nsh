@@ -134,6 +134,17 @@ impl<M: TextEngine> Core<M> {
     pub fn name_selection_ends(
         &self,
         payload: &mut EventPayload,
+        key_of: impl FnMut(NodeId, u32) -> ListItemKey,
+    ) {
+        self.name_selection_ends_in(None, payload, key_of);
+    }
+
+    /// Name both ends, also resolving nested row paths relative to the selection area.
+    #[doc(hidden)]
+    pub fn name_selection_ends_in(
+        &self,
+        area: Option<NodeId>,
+        payload: &mut EventPayload,
         mut key_of: impl FnMut(NodeId, u32) -> ListItemKey,
     ) {
         let EventPayload::Map(fields) = payload else {
@@ -151,6 +162,20 @@ impl<M: TextEngine> Core<M> {
                 number(fields, offset)? as u32,
             ))
         });
+        #[cfg(feature = "indexed-selection")]
+        for (end, (path, offset, texts)) in
+            ends.into_iter().zip(crate::selection::INDEXED_END_FIELDS)
+        {
+            if let Some((rows, item_offset, fragments)) =
+                end.and_then(|(node, at)| self.indexed_selection_end(area?, node, at))
+            {
+                fields.push((path, PayloadValue::Str(rows)));
+                fields.push((offset, PayloadValue::Number(f64::from(item_offset))));
+                fields.push((texts, PayloadValue::Str(fragments)));
+            }
+        }
+        #[cfg(not(feature = "indexed-selection"))]
+        let _ = area;
         fields.retain(|(k, _)| {
             !END_FIELDS
                 .iter()
@@ -165,6 +190,59 @@ impl<M: TextEngine> Core<M> {
             fields.push((key, PayloadValue::Str(name)));
             fields.push((offset, PayloadValue::Number(f64::from(item_offset))));
         }
+    }
+
+    /// Find the nested virtual row indices and copied runs at an endpoint.
+    /// A row index in an inner list is only meaningful within its parent item.
+    #[cfg(feature = "indexed-selection")]
+    fn indexed_selection_end(
+        &self,
+        area: NodeId,
+        text: NodeId,
+        offset: u32,
+    ) -> Option<(String, u32, String)> {
+        use std::fmt::Write as _;
+
+        let area = self.key(area).ok()?;
+        let mut cell = self.key(text).ok()?;
+        let mut rows = Vec::new();
+        let mut innermost = None;
+        while cell != area {
+            let node = &self.nodes[cell as usize];
+            let parent = node.parent;
+            if parent == NO_KEY {
+                return None;
+            }
+            if let Some(CellSlot::Item(slot)) = node.slot
+                && let Some(list) = self.nodes[parent as usize].list.as_deref()
+            {
+                rows.push(list.slots.get(slot as usize)?.rendered?);
+                innermost.get_or_insert(cell);
+            }
+            cell = parent;
+        }
+        let mut path = String::new();
+        for row in rows.into_iter().rev() {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            write!(&mut path, "{row}").ok()?;
+        }
+        // The index supplies document separators and list formatting. A
+        // raw selection offset also counts screen-dependent gaps and
+        // generated markers, so carry the copied text runs without those.
+        let mut fragments = String::new();
+        for listed in list_texts(&Nodes(self), &innermost?) {
+            let run = listed.text.copied_text(0..u32::MAX);
+            write!(&mut fragments, "{}:", run.len()).ok()?;
+            fragments.push_str(&run);
+            if self.nodes[listed.view as usize].id == text {
+                let length = utf16_len(&listed.text.text);
+                let offset = listed.text.copied_utf16_len(0..offset.min(length));
+                return Some((path, offset, fragments));
+            }
+        }
+        None
     }
 
     /// The list item around text node `text` that names a selection's end

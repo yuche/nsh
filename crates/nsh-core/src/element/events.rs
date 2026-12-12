@@ -166,10 +166,32 @@ pub struct TextSelectionEvent {
     /// is in a list item, as of the event. Before [`Self::anchor`] in the
     /// list when the user selected backward.
     pub focus: Option<TextSelectionEndpoint>,
+    /// Each virtual row from the selection area to the stationary text endpoint.
+    #[cfg(feature = "indexed-selection")]
+    #[doc(hidden)]
+    pub indexed_anchor: Option<IndexedSelectionEnd>,
+    /// Each virtual row from the selection area to the moving text.
+    #[cfg(feature = "indexed-selection")]
+    #[doc(hidden)]
+    pub indexed_focus: Option<IndexedSelectionEnd>,
     /// True while a pointer or selection-handle drag is still extending the
     /// selection; flips to `false` once the drag ends so overlays anchored at
     /// [`Self::page_bounds`] can appear without flickering mid-drag.
     pub dragging: bool,
+}
+
+/// A rendered endpoint in nested virtual lists.
+#[cfg(feature = "indexed-selection")]
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IndexedSelectionEnd {
+    /// The outermost row first, then the rows nested inside it.
+    pub rows: Vec<u32>,
+    /// UTF-16 units in the last text run.
+    pub offset: u32,
+    /// Copied text runs from the innermost row's start through the endpoint.
+    pub fragments: Vec<String>,
 }
 
 /// One end of a selection across a list's items
@@ -651,6 +673,34 @@ pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEve
         })
     };
     let [anchor, focus] = crate::selection::ITEM_FIELDS;
+    #[cfg(feature = "indexed-selection")]
+    let [indexed_anchor, indexed_focus] =
+        crate::selection::INDEXED_END_FIELDS.map(|(path, offset, texts)| {
+            let rows = string(p, path)?
+                .split('/')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let Some(PayloadValue::Number(n)) = field(p, offset) else {
+                return None;
+            };
+            if !(0.0..=f64::from(u32::MAX)).contains(n) || n.fract() != 0.0 {
+                return None;
+            }
+            let mut fragments = Vec::new();
+            let mut encoded = string(p, texts)?;
+            while !encoded.is_empty() {
+                let (length, body) = encoded.split_once(':')?;
+                let length = length.parse::<usize>().ok()?;
+                fragments.push(body.get(..length)?.to_owned());
+                encoded = body.get(length..)?;
+            }
+            Some(IndexedSelectionEnd {
+                rows,
+                offset: *n as u32,
+                fragments,
+            })
+        });
     Some(Cow::Owned(TextSelectionEvent {
         text: string(p, "text").unwrap_or_default().to_owned(),
         start,
@@ -658,6 +708,10 @@ pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEve
         page_bounds: optional_bounds("pageBounds"),
         anchor: endpoint(anchor),
         focus: endpoint(focus),
+        #[cfg(feature = "indexed-selection")]
+        indexed_anchor,
+        #[cfg(feature = "indexed-selection")]
+        indexed_focus,
         dragging: matches!(field(p, "dragging"), Some(PayloadValue::Bool(true))),
     }))
 }
@@ -1112,6 +1166,34 @@ mod tests {
             super::composition(&ended).unwrap().into_owned(),
             super::Composition::default()
         );
+    }
+
+    #[cfg(feature = "indexed-selection")]
+    #[test]
+    fn indexed_endpoints_preserve_nested_rows_and_utf8_fragments() {
+        use crate::{EventPayload, PayloadValue};
+        let event = |runs: &str| {
+            EventPayload::Map(vec![
+                ("indexedFocusRows", PayloadValue::Str("24/7".into())),
+                ("indexedFocusOffset", PayloadValue::Number(3.0)),
+                ("indexedFocusTexts", PayloadValue::Str(runs.into())),
+            ])
+        };
+        let payload = event("4:🦀3:a:b0:");
+        let selected = super::selected_text(&payload).unwrap();
+        let focus = selected.indexed_focus.as_ref().unwrap();
+        assert_eq!(focus.rows, [24, 7]);
+        assert_eq!(focus.fragments, ["🦀", "a:b", ""]);
+        assert_eq!(focus.offset, 3);
+        assert!(selected.indexed_anchor.is_none());
+        for malformed in ["2:🦀", "9:abc", "1", ":"] {
+            assert!(
+                super::selected_text(&event(malformed))
+                    .unwrap()
+                    .indexed_focus
+                    .is_none()
+            );
+        }
     }
 
     #[test]
